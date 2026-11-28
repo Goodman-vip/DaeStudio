@@ -56,20 +56,29 @@ elif [ -n "$ALT_ARCH" ] && [ -f "$SCRIPT_DIR/daed-next-linux-$ALT_ARCH" ]; then
 elif [ -f "$SCRIPT_DIR/daed-next" ]; then
     BIN_SRC="$SCRIPT_DIR/daed-next"
 elif [ -n "$REPO" ]; then
-    DL_URL="https://github.com/$REPO/releases/latest/download/daed-next-linux-$ARCH"
-    echo "[下载] 正在从 $DL_URL 下载二进制..."
-    if command -v curl >/dev/null 2>&1; then
-        curl -fSL "$DL_URL" -o "$INSTALL_TMP/daed-next-bin"
-        curl -fSL "https://github.com/$REPO/releases/latest/download/SHA256SUMS" -o "$INSTALL_TMP/SHA256SUMS"
-    else
-        wget -O "$INSTALL_TMP/daed-next-bin" "$DL_URL"
-        wget -O "$INSTALL_TMP/SHA256SUMS" "https://github.com/$REPO/releases/latest/download/SHA256SUMS"
-    fi
-    BIN_SRC="$INSTALL_TMP/daed-next-bin"
-    EXPECTED="$(awk -v name="daed-next-linux-$ARCH" '$2 == name {print $1}' "$INSTALL_TMP/SHA256SUMS")"
-    ACTUAL="$(sha256sum "$BIN_SRC" | awk '{print $1}')"
-    if [ -z "$EXPECTED" ] || [ "$EXPECTED" != "$ACTUAL" ]; then
-        echo "[错误] 安装包校验失败，未安装"; exit 1
+    echo "[下载] 正在获取 DaeStudio ($ARCH) 二进制与 SHA-256 校验文件..."
+    DL_OK=0
+    for PFX in "https://gh-proxy.com/" "https://hk.gh-proxy.com/" "https://ghfast.top/" ""; do
+        BIN_URL="${PFX}https://github.com/$REPO/releases/latest/download/daed-next-linux-$ARCH"
+        SUM_URL="${PFX}https://github.com/$REPO/releases/latest/download/SHA256SUMS"
+        rm -f "$INSTALL_TMP/daed-next-bin" "$INSTALL_TMP/SHA256SUMS"
+        if command -v curl >/dev/null 2>&1; then
+            curl -fsSL --connect-timeout 7 --max-time 90 "$SUM_URL" -o "$INSTALL_TMP/SHA256SUMS" 2>/dev/null || continue
+            curl -fsSL --connect-timeout 7 --max-time 120 "$BIN_URL" -o "$INSTALL_TMP/daed-next-bin" 2>/dev/null || continue
+        else
+            wget -q -T 20 -O "$INSTALL_TMP/SHA256SUMS" "$SUM_URL" 2>/dev/null || continue
+            wget -q -T 90 -O "$INSTALL_TMP/daed-next-bin" "$BIN_URL" 2>/dev/null || continue
+        fi
+        EXPECTED="$(awk -v name="daed-next-linux-$ARCH" '$2 == name {print $1}' "$INSTALL_TMP/SHA256SUMS")"
+        ACTUAL="$(sha256sum "$INSTALL_TMP/daed-next-bin" | awk '{print $1}')"
+        if [ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ]; then
+            BIN_SRC="$INSTALL_TMP/daed-next-bin"
+            DL_OK=1
+            break
+        fi
+    done
+    if [ "$DL_OK" != "1" ]; then
+        echo "[错误] 在线下载或 SHA-256 校验失败，未安装"; exit 1
     fi
 else
     echo "[错误] 未在安装包同目录找到 daed-next 二进制文件"
@@ -78,6 +87,7 @@ fi
 
 # Backup existing config.dae safely if present
 mkdir -p /etc/dae/daed-next /usr/share/dae /var/log/dae
+chmod 0755 /usr/share/dae /var/log/dae 2>/dev/null || true
 if [ -f /etc/dae/config.dae ] && [ ! -f /etc/dae/config.dae.orig_bak ]; then
     cp -p /etc/dae/config.dae /etc/dae/config.dae.orig_bak
     echo "[备份] 已自动备份原有配置至 /etc/dae/config.dae.orig_bak"
@@ -85,6 +95,31 @@ fi
 
 chmod 0600 /etc/dae/config.dae.orig_bak 2>/dev/null || true
 umask 022
+
+# Optional verified offline runtime. Never overwrite an existing core or database.
+if [ -d "$SCRIPT_DIR/runtime" ]; then
+    echo "[离线] 校验安装包内置内核与分流数据库..."
+    (cd "$SCRIPT_DIR/runtime" && sha256sum -c SHA256SUMS) || exit 1
+    if ! command -v dae >/dev/null 2>&1 && [ ! -x /usr/bin/dae ]; then
+        chmod 0755 "$SCRIPT_DIR/runtime/dae-linux-$ARCH"
+        "$SCRIPT_DIR/runtime/dae-linux-$ARCH" --version || exit 1
+        CORE_STAGE="$(mktemp /usr/bin/.dae-install.XXXXXX)"
+        if ! cp "$SCRIPT_DIR/runtime/dae-linux-$ARCH" "$CORE_STAGE" || ! chmod 0755 "$CORE_STAGE" || ! mv -f "$CORE_STAGE" /usr/bin/dae; then
+            rm -f "$CORE_STAGE"
+            exit 1
+        fi
+    fi
+    for GEO_FILE in geoip.dat geosite.dat; do
+        if [ ! -s "/usr/share/dae/$GEO_FILE" ]; then
+            GEO_STAGE="$(mktemp /usr/share/dae/.geo-install.XXXXXX)"
+            if ! cp "$SCRIPT_DIR/runtime/$GEO_FILE" "$GEO_STAGE" || ! chmod 0644 "$GEO_STAGE" || ! mv -f "$GEO_STAGE" "/usr/share/dae/$GEO_FILE"; then
+                rm -f "$GEO_STAGE"
+                exit 1
+            fi
+        fi
+    done
+    echo "[离线] 内核与数据库已就绪，无需联网下载。"
+fi
 
 # 3. Install for OpenWrt/iStoreOS (procd) vs Generic Linux (systemd)
 if [ -f /etc/openwrt_release ] || [ -f /etc/rc.common ]; then
@@ -222,13 +257,13 @@ VIEWEOF
     fi
 
     echo "[3/5] 正在检测 dae 内核与 GeoIP / GeoSite 分流数据库..."
-    if [ "${DAED_SKIP_BOOTSTRAP:-0}" != "1" ]; then
-        if [ ! -x /usr/bin/dae ] || [ ! -f /usr/share/dae/geoip.dat ] || [ ! -f /usr/share/dae/geosite.dat ]; then
-            /usr/bin/daed-next -bootstrap-env -dae-bin /usr/bin/dae -config /etc/dae/config.dae || \
-                echo "[提示] 在线自动下载内核或分流库未完成（可能当前网络受限），稍后可在面板网页端一键下载安装。"
-        else
-            echo "[自检] 已检测到 /usr/bin/dae 内核与分流数据库"
-        fi
+    if [ -x /usr/bin/dae ] && [ -f /usr/share/dae/geoip.dat ] && [ -f /usr/share/dae/geosite.dat ]; then
+        echo "[自检] 已检测到 /usr/bin/dae 内核与分流数据库"
+    elif [ "${DAED_SYNC_BOOTSTRAP:-0}" = "1" ] && [ "${DAED_SKIP_BOOTSTRAP:-0}" != "1" ]; then
+        /usr/bin/daed-next -bootstrap-env -dae-bin /usr/bin/dae -config /etc/dae/config.dae || \
+            echo "[提示] 在线自动下载内核或分流库未完成，面板启动后将继续在后台自动补齐。"
+    else
+        echo "[自检] 未检测到本地 dae 内核或分流库，面板启动后将在后台自动选择最快源下载补齐"
     fi
     if [ -x /usr/bin/dae ]; then
         /etc/init.d/dae enable </dev/null >/dev/null 2>&1 || true
@@ -286,13 +321,13 @@ WantedBy=multi-user.target
 SVCEOF
 
     echo "[3/5] 正在检测 dae 内核与 GeoIP / GeoSite 分流数据库..."
-    if [ "${DAED_SKIP_BOOTSTRAP:-0}" != "1" ]; then
-        if [ ! -x "$DAE_PATH" ] || [ ! -f /usr/share/dae/geoip.dat ] || [ ! -f /usr/share/dae/geosite.dat ]; then
-            /usr/local/bin/daed-next -bootstrap-env -dae-bin "$DAE_PATH" -config /etc/dae/config.dae || \
-                echo "[提示] 在线自动下载内核或分流库未完成，稍后可在面板网页端一键下载安装。"
-        else
-            echo "[自检] 已检测到 $DAE_PATH 内核与分流数据库"
-        fi
+    if [ -x "$DAE_PATH" ] && [ -f /usr/share/dae/geoip.dat ] && [ -f /usr/share/dae/geosite.dat ]; then
+        echo "[自检] 已检测到 $DAE_PATH 内核与分流数据库"
+    elif [ "${DAED_SYNC_BOOTSTRAP:-0}" = "1" ] && [ "${DAED_SKIP_BOOTSTRAP:-0}" != "1" ]; then
+        /usr/local/bin/daed-next -bootstrap-env -dae-bin "$DAE_PATH" -config /etc/dae/config.dae || \
+            echo "[提示] 在线自动下载内核或分流库未完成，面板启动后将继续在后台自动补齐。"
+    else
+        echo "[自检] 未检测到本地 $DAE_PATH 内核或分流库，面板启动后将在后台自动选择最快源下载补齐"
     fi
 
     echo "[4/5] 正在重载 systemd 并启动 DaeStudio..."

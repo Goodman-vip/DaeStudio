@@ -96,4 +96,9 @@ func TestGeoDataNormalizePresetsAndSchedule(t *testing.T) {
 	if err != nil || parsedHex != strings.Repeat("b", 64) {
 		t.Fatalf("unexpected parsed sha256: %q %v", parsedHex, err)
 	}
+
+	multi := ResolveGeoSourceCandidates(cfg, true)
+	if len(multi.GeoIPURLs) < 5 || !strings.Contains(multi.GeoIPURLs[0], "fastly.jsdelivr.net") {
+		t.Fatalf("expected fastly jsdelivr primary when bare WAN, got %+v", multi.GeoIPURLs)
+	}
 }

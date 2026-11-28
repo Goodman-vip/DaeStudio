@@ -81,12 +81,34 @@ func NewServer(statePath, daeBin string, mockMode bool, mgr *daemon.Manager, web
 	if s.initErr == nil {
 		if !s.mockMode {
 			s.restorePanelSession()
+			go s.runStartupEnvBootstrap()
 		}
 		s.syncTrackedEndpoints()
 		go s.runSubscriptionScheduler()
 		go s.runGeoDataScheduler()
 	}
 	return s
+}
+
+func (s *Server) runStartupEnvBootstrap() {
+	bin := strings.TrimSpace(s.daeBin)
+	if bin != "" && bin != "dae" && bin != "/usr/bin/dae" && bin != "/usr/local/bin/dae" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+
+	if !s.mgr.IsCoreInstalled() {
+		_ = s.mgr.InstallCore(ctx, "latest")
+		return
+	}
+	s.mu.RLock()
+	geoCfg := s.state.GeoData
+	s.mu.RUnlock()
+	geoSt := s.mgr.InspectGeoData(geoCfg)
+	if !geoSt.GeoIP.Exists || !geoSt.GeoSite.Exists {
+		_, _ = s.mgr.UpdateGeoData(ctx, geoCfg, "all")
+	}
 }
 
 func (s *Server) syncTrackedEndpoints() {

@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -95,6 +96,12 @@ func (s *Server) executeGeoDataUpdate(ctx context.Context, target string) (strin
 	}
 
 	msg, updateErr := s.mgr.UpdateGeoData(ctx, norm, target)
+	if errors.Is(updateErr, daemon.ErrGeoDataBusy) {
+		s.mu.RLock()
+		rev := s.state.Revision
+		s.mu.RUnlock()
+		return "", s.mgr.InspectGeoData(norm), rev, updateErr
+	}
 	nowStr := time.Now().Format(time.RFC3339)
 
 	s.mu.Lock()

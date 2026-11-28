@@ -31,6 +31,8 @@ type LogEntry struct {
 type RuntimeStats struct {
 	Running         bool                       `json:"running"`
 	CoreInstalled   bool                       `json:"coreInstalled"`
+	CoreInstalling  bool                       `json:"coreInstalling"`
+	CoreInstallStep string                     `json:"coreInstallStep,omitempty"`
 	MockMode        bool                       `json:"mockMode"`
 	PID             int                        `json:"pid"`
 	UptimeSeconds   int64                      `json:"uptimeSeconds"`
@@ -60,17 +62,21 @@ type Manager struct {
 	maxLogs        int
 	logMinOffset   int64
 
-	lastNetSample time.Time
-	lastRxBytes   int64
-	lastTxBytes   int64
-	lastUpBps     int64
-	lastDownBps   int64
-	totalRx       int64
-	totalTx       int64
-	tickSeq       int64
-	traffic       *nodeTrafficTracker
-	geoMu         sync.Mutex
-	geoUpdating   bool
+	lastNetSample   time.Time
+	lastRxBytes     int64
+	lastTxBytes     int64
+	lastUpBps       int64
+	lastDownBps     int64
+	totalRx         int64
+	totalTx         int64
+	tickSeq         int64
+	traffic         *nodeTrafficTracker
+	coreMu          sync.Mutex
+	coreInstalling  bool
+	coreInstallStep string
+	consoleProgress bool
+	geoMu           sync.Mutex
+	geoUpdating     bool
 }
 
 func NewManager(daeBin, configPath string, forceMock bool) *Manager {
@@ -180,7 +186,9 @@ func (m *Manager) EnsureServiceScripts(daeBinPath string) error {
 		return nil
 	}
 	_ = os.MkdirAll("/usr/share/dae", 0o755)
+	_ = os.Chmod("/usr/share/dae", 0o755)
 	_ = os.MkdirAll("/var/log/dae", 0o755)
+	_ = os.Chmod("/var/log/dae", 0o755)
 
 	if isOpenWrtHost() {
 		if _, err := os.Stat("/etc/init.d/dae"); os.IsNotExist(err) {
@@ -652,6 +660,8 @@ func (m *Manager) Stats() RuntimeStats {
 
 	upBps, downBps := m.sampleBandwidthUnlocked()
 	running := m.running
+	coreInstalling := m.coreInstalling
+	coreInstallStep := m.coreInstallStep
 	mockMode := m.mockMode
 	pid := m.pid
 	totalTx := m.totalTx
@@ -671,6 +681,8 @@ func (m *Manager) Stats() RuntimeStats {
 	return RuntimeStats{
 		Running:         running,
 		CoreInstalled:   coreInstalled,
+		CoreInstalling:  coreInstalling,
+		CoreInstallStep: coreInstallStep,
 		MockMode:        mockMode,
 		PID:             pid,
 		UptimeSeconds:   uptime,
@@ -1001,5 +1013,8 @@ func (m *Manager) appendLogUnlocked(level, msg string) {
 	m.logs = append(m.logs, entry)
 	if len(m.logs) > m.maxLogs {
 		m.logs = m.logs[len(m.logs)-m.maxLogs:]
+	}
+	if m.consoleProgress {
+		fmt.Printf("  [%s] %s\n", strings.ToUpper(level), msg)
 	}
 }

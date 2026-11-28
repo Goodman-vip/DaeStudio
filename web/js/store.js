@@ -18,6 +18,8 @@ export const store = {
   stats: {
     running: false,
     coreInstalled: true,
+    coreInstalling: false,
+    coreInstallStep: "",
     mockMode: false,
     pid: 0,
     uptimeSeconds: 0,

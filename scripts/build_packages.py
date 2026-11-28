@@ -169,6 +169,7 @@ start_service() {
     postinst = b"""#!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 mkdir -p /etc/dae/daed-next /usr/share/dae /var/log/dae
+chmod 0755 /usr/share/dae /var/log/dae 2>/dev/null || true
 if [ -f /etc/dae/config.dae ] && [ ! -f /etc/dae/config.dae.orig_bak ]; then
     cp -p /etc/dae/config.dae /etc/dae/config.dae.orig_bak
     chmod 0600 /etc/dae/config.dae.orig_bak
@@ -326,6 +327,7 @@ WantedBy=multi-user.target
     postinst = b"""#!/bin/sh
 set -e
 mkdir -p /etc/dae/daed-next /usr/share/dae /var/log/dae
+chmod 0755 /usr/share/dae /var/log/dae 2>/dev/null || true
 if [ -f /etc/dae/config.dae ] && [ ! -f /etc/dae/config.dae.orig_bak ]; then
     cp -p /etc/dae/config.dae /etc/dae/config.dae.orig_bak
     chmod 0600 /etc/dae/config.dae.orig_bak

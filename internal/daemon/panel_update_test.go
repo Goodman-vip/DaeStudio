@@ -38,4 +38,18 @@ func TestLatestPanelReleaseInSharedRepository(t *testing.T) {
 	if release.Tag != panel.Tag || version != "v1.0.0" {
 		t.Fatalf("selected %q, %q", release.Tag, version)
 	}
+
+	candsBare := buildGitHubAssetCandidates("https://github.com/daeuniverse/dae/releases/download/v1.0.0/dae-linux-arm64.zip", true)
+	if len(candsBare) < 4 || !strings.HasPrefix(candsBare[0], "https://gh-proxy.com/") || candsBare[len(candsBare)-1] != "https://github.com/daeuniverse/dae/releases/download/v1.0.0/dae-linux-arm64.zip" {
+		t.Fatalf("unexpected bare mirror order: %+v", candsBare)
+	}
+	candsProxied := buildGitHubAssetCandidates("https://github.com/daeuniverse/dae/releases/download/v1.0.0/dae-linux-arm64.zip", false)
+	if candsProxied[0] != "https://github.com/daeuniverse/dae/releases/download/v1.0.0/dae-linux-arm64.zip" {
+		t.Fatalf("unexpected proxied order: %+v", candsProxied)
+	}
+
+	sampleDgst := "MD5= 1234\nSHA1= 5678\nSHA2-256= " + strings.Repeat("c", 64) + "\nSHA2-512= 9999\n"
+	if gotHex, ok := parseDgstSHA256(sampleDgst); !ok || gotHex != strings.Repeat("c", 64) {
+		t.Fatalf("failed to parse .dgst SHA2-256: %q %v", gotHex, ok)
+	}
 }

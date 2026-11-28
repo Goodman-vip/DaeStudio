@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"daed-next/internal/model"
@@ -44,12 +46,12 @@ type GeoFileStatus struct {
 
 // GeoDataStatus aggregates local file metadata, schedule info, and active update progress.
 type GeoDataStatus struct {
-	Dir       string             `json:"dir"`
-	Updating  bool               `json:"updating"`
-	GeoIP     GeoFileStatus      `json:"geoip"`
-	GeoSite   GeoFileStatus      `json:"geosite"`
+	Dir       string              `json:"dir"`
+	Updating  bool                `json:"updating"`
+	GeoIP     GeoFileStatus       `json:"geoip"`
+	GeoSite   GeoFileStatus       `json:"geosite"`
 	Config    model.GeoDataConfig `json:"config"`
-	NextRunAt string             `json:"nextRunAt,omitempty"`
+	NextRunAt string              `json:"nextRunAt,omitempty"`
 }
 
 // GeoSourceURLs holds resolved download and optional SHA-256 checksum URLs.
@@ -123,6 +125,86 @@ func NormalizeGeoDataConfig(cfg model.GeoDataConfig) (model.GeoDataConfig, error
 		out.IntervalDays = 30
 	}
 	return out, nil
+}
+
+// GeoSourceCandidates holds ordered primary & fallback URLs for GeoIP and GeoSite files.
+type GeoSourceCandidates struct {
+	GeoIPURLs      []string
+	GeoIPSumURLs   []string
+	GeoSiteURLs    []string
+	GeoSiteSumURLs []string
+}
+
+func nonEmptyStrings(items ...string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, s := range items {
+		s = strings.TrimSpace(s)
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// ResolveGeoSourceCandidates returns ordered primary + domestic-friendly CDN/mirror fallback URLs.
+func ResolveGeoSourceCandidates(cfg model.GeoDataConfig, preferMirrors bool) GeoSourceCandidates {
+	preset := strings.ToLower(strings.TrimSpace(cfg.Preset))
+	if preset == "custom" {
+		return GeoSourceCandidates{
+			GeoIPURLs:      nonEmptyStrings(cfg.GeoIPURL),
+			GeoIPSumURLs:   nonEmptyStrings(cfg.GeoIPSumURL),
+			GeoSiteURLs:    nonEmptyStrings(cfg.GeoSiteURL),
+			GeoSiteSumURLs: nonEmptyStrings(cfg.GeoSiteSumURL),
+		}
+	}
+
+	buildRepoCandidates := func(ghOwnerRepo, releaseBranch, fileName string) []string {
+		ghDirect := "https://github.com/" + ghOwnerRepo + "/releases/latest/download/" + fileName
+		var mirrors []string
+		if releaseBranch != "" {
+			mirrors = append(mirrors,
+				"https://fastly.jsdelivr.net/gh/"+ghOwnerRepo+"@"+releaseBranch+"/"+fileName,
+				"https://gcore.jsdelivr.net/gh/"+ghOwnerRepo+"@"+releaseBranch+"/"+fileName,
+				"https://cdn.jsdelivr.net/gh/"+ghOwnerRepo+"@"+releaseBranch+"/"+fileName,
+			)
+		}
+		for _, pfx := range githubAssetMirrorPrefixes {
+			mirrors = append(mirrors, pfx+ghDirect)
+		}
+		if releaseBranch != "" {
+			mirrors = append(mirrors, "https://testingcf.jsdelivr.net/gh/"+ghOwnerRepo+"@"+releaseBranch+"/"+fileName)
+		}
+		if preferMirrors {
+			return nonEmptyStrings(append(mirrors, ghDirect)...)
+		}
+		return nonEmptyStrings(append([]string{ghDirect}, mirrors...)...)
+	}
+
+	switch preset {
+	case "metacubex":
+		return GeoSourceCandidates{
+			GeoIPURLs:      buildRepoCandidates("MetaCubeX/meta-rules-dat", "release", "geoip.dat"),
+			GeoIPSumURLs:   buildRepoCandidates("MetaCubeX/meta-rules-dat", "release", "geoip.dat.sha256sum"),
+			GeoSiteURLs:    buildRepoCandidates("MetaCubeX/meta-rules-dat", "release", "geosite.dat"),
+			GeoSiteSumURLs: buildRepoCandidates("MetaCubeX/meta-rules-dat", "release", "geosite.dat.sha256sum"),
+		}
+	case "v2fly":
+		return GeoSourceCandidates{
+			GeoIPURLs:      buildRepoCandidates("v2fly/geoip", "", "geoip.dat"),
+			GeoIPSumURLs:   buildRepoCandidates("v2fly/geoip", "", "geoip.dat.sha256sum"),
+			GeoSiteURLs:    buildRepoCandidates("v2fly/domain-list-community", "", "dlc.dat"),
+			GeoSiteSumURLs: buildRepoCandidates("v2fly/domain-list-community", "", "dlc.dat.sha256sum"),
+		}
+	default:
+		return GeoSourceCandidates{
+			GeoIPURLs:      buildRepoCandidates("Loyalsoldier/v2ray-rules-dat", "release", "geoip.dat"),
+			GeoIPSumURLs:   buildRepoCandidates("Loyalsoldier/v2ray-rules-dat", "release", "geoip.dat.sha256sum"),
+			GeoSiteURLs:    buildRepoCandidates("Loyalsoldier/v2ray-rules-dat", "release", "geosite.dat"),
+			GeoSiteSumURLs: buildRepoCandidates("Loyalsoldier/v2ray-rules-dat", "release", "geosite.dat.sha256sum"),
+		}
+	}
 }
 
 // ResolveGeoSources returns download & checksum URLs for a normalized GeoDataConfig.
@@ -284,48 +366,124 @@ func validateSafeHTTPSURL(raw string) error {
 	return nil
 }
 
+func dialSafePublicIPv4First(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	portNum, err := strconv.Atoi(portStr)
+	if err != nil || portNum <= 0 || portNum > 65535 {
+		return nil, fmt.Errorf("无效端口")
+	}
+	cleanHost := host
+	if idx := strings.IndexByte(cleanHost, '%'); idx >= 0 {
+		cleanHost = cleanHost[:idx]
+	}
+	var addrs []netip.Addr
+	if literal, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
+		addrs = []netip.Addr{literal}
+	} else {
+		lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		addrs, err = net.DefaultResolver.LookupNetIP(lookupCtx, "ip", host)
+		cancel()
+		if err != nil || len(addrs) == 0 {
+			return nil, fmt.Errorf("无法解析域名 %s", host)
+		}
+	}
+	var v4Addrs, v6Addrs []netip.Addr
+	for _, ip := range addrs {
+		unmapped := ip.Unmap()
+		if isDisallowedGeoAddr(unmapped) {
+			return nil, fmt.Errorf("禁止连接内网或保留地址 (SSRF 防护)")
+		}
+		if unmapped.Is4() {
+			v4Addrs = append(v4Addrs, unmapped)
+		} else {
+			v6Addrs = append(v6Addrs, unmapped)
+		}
+	}
+	ordered := append(v4Addrs, v6Addrs...)
+	dialer := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 15 * time.Second}
+	var lastErr error
+	for _, ip := range ordered {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), portStr))
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+	}
+	return nil, lastErr
+}
+
+type stallWatchReader struct {
+	r              io.ReadCloser
+	cancel         context.CancelFunc
+	idleTimeout    time.Duration
+	minBytesPerSec int64
+	startedAt      time.Time
+	totalBytes     int64
+	stalled        atomic.Bool
+	timer          *time.Timer
+}
+
+func newStallWatchReader(r io.ReadCloser, cancel context.CancelFunc, idleTimeout time.Duration, minBytesPerSec int64) *stallWatchReader {
+	sw := &stallWatchReader{
+		r:              r,
+		cancel:         cancel,
+		idleTimeout:    idleTimeout,
+		minBytesPerSec: minBytesPerSec,
+		startedAt:      time.Now(),
+	}
+	sw.timer = time.AfterFunc(idleTimeout, func() {
+		sw.stalled.Store(true)
+		if cancel != nil {
+			cancel()
+		}
+	})
+	return sw
+}
+
+func (s *stallWatchReader) Read(p []byte) (int, error) {
+	s.timer.Reset(s.idleTimeout)
+	n, err := s.r.Read(p)
+	s.timer.Stop()
+	if s.stalled.Load() {
+		return n, fmt.Errorf("下载连接超过 %v 无响应，自动切换备用线路", s.idleTimeout)
+	}
+	if n > 0 {
+		s.totalBytes += int64(n)
+		if s.minBytesPerSec > 0 {
+			elapsed := time.Since(s.startedAt)
+			if elapsed >= 12*time.Second && float64(s.totalBytes)/elapsed.Seconds() < float64(s.minBytesPerSec) {
+				if s.cancel != nil {
+					s.cancel()
+				}
+				return n, fmt.Errorf("当前线路下载速率过低 (<%d KB/s)，自动切换备用线路", s.minBytesPerSec/1024)
+			}
+		}
+	}
+	return n, err
+}
+
+func (s *stallWatchReader) Close() error {
+	s.timer.Stop()
+	err := s.r.Close()
+	if s.cancel != nil {
+		s.cancel()
+	}
+	return err
+}
+
 func newSafeGeoClient(timeout time.Duration) (*http.Client, *http.Transport) {
-	dialer := &net.Dialer{Timeout: 12 * time.Second}
 	transport := &http.Transport{
-		Proxy:             nil,
-		ForceAttemptHTTP2: true,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, portStr, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			portNum, err := strconv.Atoi(portStr)
-			if err != nil || portNum <= 0 || portNum > 65535 {
-				return nil, fmt.Errorf("无效端口")
-			}
-			cleanHost := host
-			if idx := strings.IndexByte(cleanHost, '%'); idx >= 0 {
-				cleanHost = cleanHost[:idx]
-			}
-			var addrs []netip.Addr
-			if literal, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
-				addrs = []netip.Addr{literal}
-			} else {
-				addrs, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-				if err != nil || len(addrs) == 0 {
-					return nil, fmt.Errorf("无法解析域名 %s", host)
-				}
-			}
-			for _, ip := range addrs {
-				if isDisallowedGeoAddr(ip) {
-					return nil, fmt.Errorf("禁止连接内网或保留地址 (SSRF 防护)")
-				}
-			}
-			var lastErr error
-			for _, ip := range addrs {
-				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), portStr))
-				if dialErr == nil {
-					return conn, nil
-				}
-				lastErr = dialErr
-			}
-			return nil, lastErr
-		},
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   6 * time.Second,
+		ResponseHeaderTimeout: 8 * time.Second,
+		DialContext:           dialSafePublicIPv4First,
 	}
 	client := &http.Client{
 		Timeout:   timeout,
@@ -446,9 +604,13 @@ func (m *Manager) InspectGeoData(cfg model.GeoDataConfig) GeoDataStatus {
 	}
 }
 
+var ErrGeoDataBusy = errors.New("分流数据库正在更新中，请稍候")
+
 // UpdateGeoData downloads, SHA-256 checks, dae-validates, atomically swaps geoip.dat/geosite.dat,
 // and smoothly hot-reloads dae if running. `target` may be "all", "geoip", or "geosite".
 func (m *Manager) UpdateGeoData(ctx context.Context, cfg model.GeoDataConfig, target string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
 	norm, err := NormalizeGeoDataConfig(cfg)
 	if err != nil {
 		return "", err
@@ -462,7 +624,7 @@ func (m *Manager) UpdateGeoData(ctx context.Context, cfg model.GeoDataConfig, ta
 	}
 
 	if !m.geoMu.TryLock() {
-		return "", fmt.Errorf("分流数据库正在更新中，请稍候")
+		return "", ErrGeoDataBusy
 	}
 	defer m.geoMu.Unlock()
 
@@ -479,6 +641,7 @@ func (m *Manager) UpdateGeoData(ctx context.Context, cfg model.GeoDataConfig, ta
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", fmt.Errorf("创建规则库目录失败: %w", err)
 	}
+	_ = os.Chmod(dir, 0o755)
 
 	if m.mockMode {
 		nowPayload := fmt.Sprintf("MOCK-GEODATA-%d-%s", time.Now().UnixNano(), strings.Repeat("X", 4200))
@@ -497,18 +660,18 @@ func (m *Manager) UpdateGeoData(ctx context.Context, cfg model.GeoDataConfig, ta
 		return msg, nil
 	}
 
-	sources := ResolveGeoSources(norm)
+	sources := ResolveGeoSourceCandidates(norm, detectDaePID() == 0)
 	type fileJob struct {
-		name   string
-		dlURL  string
-		sumURL string
+		name    string
+		dlURLs  []string
+		sumURLs []string
 	}
 	var jobs []fileJob
 	if target == "all" || target == "geoip" {
-		jobs = append(jobs, fileJob{name: "geoip.dat", dlURL: sources.GeoIPURL, sumURL: sources.GeoIPSumURL})
+		jobs = append(jobs, fileJob{name: "geoip.dat", dlURLs: sources.GeoIPURLs, sumURLs: sources.GeoIPSumURLs})
 	}
 	if target == "all" || target == "geosite" {
-		jobs = append(jobs, fileJob{name: "geosite.dat", dlURL: sources.GeoSiteURL, sumURL: sources.GeoSiteSumURL})
+		jobs = append(jobs, fileJob{name: "geosite.dat", dlURLs: sources.GeoSiteURLs, sumURLs: sources.GeoSiteSumURLs})
 	}
 
 	stageDir, err := os.MkdirTemp(dir, ".daestudio-geodata-*")
@@ -517,7 +680,7 @@ func (m *Manager) UpdateGeoData(ctx context.Context, cfg model.GeoDataConfig, ta
 	}
 	defer os.RemoveAll(stageDir)
 
-	client, transport := newSafeGeoClient(180 * time.Second)
+	client, transport := newSafeGeoClient(150 * time.Second)
 	defer transport.CloseIdleConnections()
 
 	var updatedNames []string
@@ -527,28 +690,43 @@ func (m *Manager) UpdateGeoData(ctx context.Context, cfg model.GeoDataConfig, ta
 		destPath := filepath.Join(dir, job.name)
 		var expectedHex string
 
-		if job.sumURL != "" {
-			sumCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
-			req, reqErr := http.NewRequestWithContext(sumCtx, http.MethodGet, job.sumURL, nil)
-			if reqErr != nil {
+		if len(job.sumURLs) > 0 {
+			var lastSumErr error
+			for _, sumURL := range job.sumURLs {
+				if ctx.Err() != nil {
+					return "", ctx.Err()
+				}
+				sumCtx, cancel := context.WithTimeout(ctx, 14*time.Second)
+				req, reqErr := http.NewRequestWithContext(sumCtx, http.MethodGet, sumURL, nil)
+				if reqErr != nil {
+					cancel()
+					lastSumErr = reqErr
+					continue
+				}
+				req.Header.Set("User-Agent", "DaeStudio/"+PanelVersion)
+				resp, doErr := client.Do(req)
+				if doErr != nil {
+					cancel()
+					lastSumErr = doErr
+					continue
+				}
+				rawSum, readErr := io.ReadAll(io.LimitReader(resp.Body, 8192))
+				resp.Body.Close()
 				cancel()
-				return "", reqErr
+				if resp.StatusCode != http.StatusOK || readErr != nil {
+					lastSumErr = fmt.Errorf("%s 返回 HTTP %d", hostOfURL(sumURL), resp.StatusCode)
+					continue
+				}
+				parsed, parseErr := parseFirstSHA256Hex(string(rawSum))
+				if parseErr != nil {
+					lastSumErr = parseErr
+					continue
+				}
+				expectedHex = parsed
+				break
 			}
-			req.Header.Set("User-Agent", "DaeStudio/"+PanelVersion)
-			resp, doErr := client.Do(req)
-			if doErr != nil {
-				cancel()
-				return "", fmt.Errorf("获取 %s 校验文件失败: %w", job.name, doErr)
-			}
-			rawSum, readErr := io.ReadAll(io.LimitReader(resp.Body, 8192))
-			resp.Body.Close()
-			cancel()
-			if resp.StatusCode != http.StatusOK || readErr != nil {
-				return "", fmt.Errorf("读取 %s 校验文件返回 HTTP %d", job.name, resp.StatusCode)
-			}
-			expectedHex, err = parseFirstSHA256Hex(string(rawSum))
-			if err != nil {
-				return "", fmt.Errorf("解析 %s 校验值失败: %w", job.name, err)
+			if expectedHex == "" {
+				return "", fmt.Errorf("获取 %s 校验值失败: %w", job.name, lastSumErr)
 			}
 
 			// Smart skip: if local file already matches upstream SHA-256, avoid 24MB flash rewrite!
@@ -558,35 +736,64 @@ func (m *Manager) UpdateGeoData(ctx context.Context, cfg model.GeoDataConfig, ta
 			}
 		}
 
-		dlReq, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, job.dlURL, nil)
-		if reqErr != nil {
-			return "", reqErr
-		}
-		dlReq.Header.Set("User-Agent", "DaeStudio/"+PanelVersion)
-		dlResp, doErr := client.Do(dlReq)
-		if doErr != nil {
-			return "", fmt.Errorf("下载 %s 失败: %w", job.name, doErr)
-		}
-		if dlResp.StatusCode != http.StatusOK {
-			dlResp.Body.Close()
-			return "", fmt.Errorf("下载 %s 返回 HTTP %d", job.name, dlResp.StatusCode)
-		}
-
 		stagedPath := filepath.Join(stageDir, job.name)
-		hasher := sha256.New()
-		writeErr := writeSyncedFile(stagedPath, io.TeeReader(dlResp.Body, hasher), 0o644, geoMaxSize)
-		dlResp.Body.Close()
-		if writeErr != nil {
-			return "", fmt.Errorf("保存 %s 失败: %w", job.name, writeErr)
-		}
-		stInfo, statErr := os.Stat(stagedPath)
-		if statErr != nil || stInfo.Size() < geoMinSize {
-			return "", fmt.Errorf("下载的 %s 文件不完整 (%d B)", job.name, stInfo.Size())
-		}
+		var lastDlErr error
+		downloadedOK := false
 
-		actualHex := hex.EncodeToString(hasher.Sum(nil))
-		if expectedHex != "" && actualHex != expectedHex {
-			return "", fmt.Errorf("%s SHA-256 校验未通过（期望 %s…，实际 %s…）", job.name, expectedHex[:12], actualHex[:12])
+		for _, dlURL := range job.dlURLs {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			_ = os.Remove(stagedPath)
+			dlCtx, dlCancel := context.WithTimeout(ctx, 90*time.Second)
+			dlReq, reqErr := http.NewRequestWithContext(dlCtx, http.MethodGet, dlURL, nil)
+			if reqErr != nil {
+				dlCancel()
+				lastDlErr = reqErr
+				continue
+			}
+			dlReq.Header.Set("User-Agent", "DaeStudio/"+PanelVersion)
+			dlResp, doErr := client.Do(dlReq)
+			if doErr != nil {
+				dlCancel()
+				lastDlErr = fmt.Errorf("%s 连接失败: %w", hostOfURL(dlURL), doErr)
+				m.appendLog("warn", fmt.Sprintf("下载 %s 线路 %s 未成功，自动切换备用源", job.name, hostOfURL(dlURL)))
+				continue
+			}
+			if dlResp.StatusCode != http.StatusOK {
+				dlResp.Body.Close()
+				dlCancel()
+				lastDlErr = fmt.Errorf("%s 返回 HTTP %d", hostOfURL(dlURL), dlResp.StatusCode)
+				m.appendLog("warn", fmt.Sprintf("下载 %s 线路 %s 返回 HTTP %d，自动切换备用源", job.name, hostOfURL(dlURL), dlResp.StatusCode))
+				continue
+			}
+
+			guardedBody := newStallWatchReader(dlResp.Body, dlCancel, 12*time.Second, 24*1024)
+			hasher := sha256.New()
+			writeErr := writeSyncedFile(stagedPath, io.TeeReader(guardedBody, hasher), 0o644, geoMaxSize)
+			guardedBody.Close()
+			if writeErr != nil {
+				lastDlErr = fmt.Errorf("%s 传输中断: %w", hostOfURL(dlURL), writeErr)
+				m.appendLog("warn", fmt.Sprintf("下载 %s 线路 %s 传输未完成，自动切换备用源", job.name, hostOfURL(dlURL)))
+				continue
+			}
+			stInfo, statErr := os.Stat(stagedPath)
+			if statErr != nil || stInfo.Size() < geoMinSize {
+				lastDlErr = fmt.Errorf("%s 文件不完整", hostOfURL(dlURL))
+				continue
+			}
+			actualHex := hex.EncodeToString(hasher.Sum(nil))
+			if expectedHex != "" && actualHex != expectedHex {
+				lastDlErr = fmt.Errorf("%s SHA-256 校验未通过", hostOfURL(dlURL))
+				m.appendLog("warn", fmt.Sprintf("%s 线路 %s SHA-256 不一致，已拒绝并切换备用源", job.name, hostOfURL(dlURL)))
+				continue
+			}
+			m.appendLog("info", fmt.Sprintf("已通过 %s 完成 %s 下载与 SHA-256 校验", hostOfURL(dlURL), job.name))
+			downloadedOK = true
+			break
+		}
+		if !downloadedOK {
+			return "", fmt.Errorf("下载 %s 失败（全部备用源已尝试）: %w", job.name, lastDlErr)
 		}
 		updatedNames = append(updatedNames, job.name)
 	}

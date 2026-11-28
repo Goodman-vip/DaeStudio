@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -32,9 +33,37 @@ func main() {
 
 	mgr := daemon.NewManager(*daeBin, *configPath, *mock)
 	if *bootstrapEnv {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		const bootstrapTimeout = 4 * time.Minute
+		ctx, cancel := context.WithTimeout(context.Background(), bootstrapTimeout)
 		defer cancel()
-		if err := mgr.BootstrapEnvironment(ctx); err != nil {
+		fmt.Println("[自检] 正在检查运行环境，联网补齐最多等待约 4 分钟。")
+		done := make(chan struct{})
+		stopped := make(chan struct{})
+		go func() {
+			defer close(stopped)
+			start := time.Now()
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-done:
+					return
+				case <-ticker.C:
+					step := mgr.CoreInstallStep()
+					if step == "" {
+						step = "正在检查运行环境或补齐分流库"
+					}
+					fmt.Printf("[进度] 已等待 %d 秒：%s\n", int(time.Since(start).Seconds()), step)
+				}
+			}
+		}()
+		err := mgr.BootstrapEnvironment(ctx)
+		close(done)
+		<-stopped
+		if err != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				fmt.Fprintln(os.Stderr, "[提示] 联网补齐已超时，请检查网络后重试。")
+			}
 			fmt.Fprintf(os.Stderr, "[提示] 自动补齐运行环境未完全成功: %v\n", err)
 			os.Exit(1)
 		}

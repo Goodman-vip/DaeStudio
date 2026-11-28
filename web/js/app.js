@@ -125,11 +125,21 @@ function startTelemetryLoop() {
       }
       if (data.stats) {
         const coreChanged = store.stats?.coreInstalled !== data.stats.coreInstalled;
+        const installFinished = Boolean(store.stats?.coreInstalling) && !data.stats.coreInstalling;
         store.stats = data.stats;
         chart.push(data.stats.uploadBps, data.stats.downloadBps);
-        if (coreChanged && !modalOpen) {
+        if ((coreChanged || installFinished) && !modalOpen) {
           await loadBootstrap();
+          if (coreChanged && store.stats?.coreInstalled) {
+            toast("dae 内核、自启服务与分流数据库已全部自动安装就绪！", "success");
+          }
           return;
+        }
+        if (data.stats.coreInstalling) {
+          const msgEl = document.getElementById("ov-env-setup-msg");
+          if (msgEl && data.stats.coreInstallStep) {
+            msgEl.textContent = data.stats.coreInstallStep;
+          }
         }
       }
       if (data.logs) store.logs = data.logs;
@@ -312,7 +322,10 @@ function syncHeader() {
   const pill = document.getElementById("service-pill");
   const txt = document.getElementById("service-status-text");
   if (pill && txt) {
-    if (!store.stats.mockMode && store.stats.coreInstalled === false) {
+    if (!store.stats.mockMode && store.stats.coreInstalling) {
+      pill.className = "state-badge offline";
+      txt.textContent = "正在安装内核…";
+    } else if (!store.stats.mockMode && store.stats.coreInstalled === false) {
       pill.className = "state-badge offline";
       txt.textContent = "未安装内核";
     } else if (store.stats.running) {
@@ -542,12 +555,20 @@ function renderOverview(root) {
       coreMissing
         ? `<div class="panel panel-pad" style="border-color:var(--warn);background:var(--warn-bg);display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;">
             <div style="min-width:240px;flex:1;">
-              <div style="font-weight:700;font-size:15px;color:var(--text);">尚未检测到 dae 内核（/usr/bin/dae）</div>
+              <div style="font-weight:700;font-size:15px;color:var(--text);">${
+                s.coreInstalling ? "检测到未安装内核，正在后台自动下载并安装…" : "尚未检测到 dae 内核（/usr/bin/dae）"
+              }</div>
               <div id="ov-env-setup-msg" style="font-size:13.5px;color:var(--text-sec);margin-top:4px;line-height:1.55;">
-                点击右侧按钮将从官方仓库自动下载当前架构稳定版 <code class="mono">dae</code> 内核、自动补齐开机自启服务脚本及 <code class="mono">geoip.dat</code> / <code class="mono">geosite.dat</code> 分流数据库；完成后导入节点点击「保存并应用」即可直接使用。
+                ${
+                  s.coreInstalling
+                    ? escapeHTML(s.coreInstallStep || "正在依次尝试下载源并校验内核与分流数据库，最多等待约 5 分钟…")
+                    : s.coreInstallStep ? escapeHTML(s.coreInstallStep) : '已内置官方源与多条国内加速备用线路，点击右侧按钮将自动下载当前架构稳定版 <code class="mono">dae</code> 内核、补齐开机自启服务及 <code class="mono">geoip.dat</code> / <code class="mono">geosite.dat</code> 分流库；完成后导入节点即可直接使用。'
+                }
               </div>
             </div>
-            <button type="button" class="btn btn-primary" id="ov-btn-bootstrap-core">一键自动安装内核与分流库</button>
+            <button type="button" class="btn btn-primary" id="ov-btn-bootstrap-core" ${s.coreInstalling ? "disabled" : ""}>${
+              s.coreInstalling ? "自动下载安装中…" : "一键自动安装内核与分流库"
+            }</button>
           </div>`
         : geoMissing
         ? `<div class="panel panel-pad" style="border-color:var(--warn);background:var(--warn-bg);display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;">

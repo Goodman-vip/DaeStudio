@@ -157,48 +157,133 @@ func resolveSelfExecutable() (string, bool) {
 	return exe, true
 }
 
-func fetchGitHubRelease(ctx context.Context, rawURL string) (io.ReadCloser, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return nil, err
+var githubAssetMirrorPrefixes = []string{
+	"https://gh-proxy.com/",
+	"https://hk.gh-proxy.com/",
+	"https://ghfast.top/",
+}
+
+func isAllowedReleaseHost(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "github.com", "api.github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+		"gh-proxy.com", "gh-proxy.org", "hk.gh-proxy.com", "hk.gh-proxy.org", "ghfast.top":
+		return true
+	default:
+		return false
 	}
+}
+
+func hostOfURL(rawURL string) string {
+	if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
+		return u.Hostname()
+	}
+	return rawURL
+}
+
+func buildGitHubAssetCandidates(rawURL string, preferMirrors bool) []string {
+	trimmed := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(trimmed, "https://github.com/") {
+		return []string{trimmed}
+	}
+	mirrors := make([]string, 0, len(githubAssetMirrorPrefixes))
+	for _, prefix := range githubAssetMirrorPrefixes {
+		mirrors = append(mirrors, prefix+trimmed)
+	}
+	if preferMirrors {
+		return append(mirrors, trimmed)
+	}
+	out := make([]string, 0, 1+len(mirrors))
+	out = append(out, trimmed)
+	out = append(out, mirrors...)
+	return out
+}
+
+func fetchGitHubSingleURL(ctx context.Context, rawURL string, timeout time.Duration) (io.ReadCloser, string, error) {
+	reqCtx, reqCancel := context.WithTimeout(ctx, timeout)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		reqCancel()
+		return nil, "", err
+	}
+	isAPICall := strings.EqualFold(req.URL.Hostname(), "api.github.com")
 	req.Header.Set("User-Agent", "DaeStudio/"+PanelVersion)
-	if strings.EqualFold(req.URL.Hostname(), "api.github.com") {
+	if isAPICall {
 		req.Header.Set("Accept", "application/vnd.github+json")
 	}
 	transport := &http.Transport{
-		Proxy:             nil,
-		ForceAttemptHTTP2: true,
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		DialContext:           dialSafePublicIPv4First,
+		TLSHandshakeTimeout:   6 * time.Second,
+		ResponseHeaderTimeout: 8 * time.Second,
 	}
+	var finalURL string
 	client := &http.Client{
-		Timeout:   90 * time.Second,
+		Timeout:   timeout,
 		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			host := req.URL.Hostname()
-			if len(via) >= 5 || req.URL.Scheme != "https" || req.URL.User != nil ||
-				(req.URL.Port() != "" && req.URL.Port() != "443") ||
-				(host != "github.com" && host != "api.github.com" && host != "release-assets.githubusercontent.com" && host != "objects.githubusercontent.com") {
-				return fmt.Errorf("GitHub 下载重定向地址不受信任")
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			host := r.URL.Hostname()
+			if len(via) >= 6 || r.URL.Scheme != "https" || r.URL.User != nil ||
+				(r.URL.Port() != "" && r.URL.Port() != "443") {
+				return fmt.Errorf("下载重定向地址不受信任 (%s)", host)
 			}
+			if isAPICall {
+				if !isAllowedReleaseHost(host) {
+					return fmt.Errorf("API 重定向地址不受信任 (%s)", host)
+				}
+			} else if err := validateSafeHTTPSURL(r.URL.String()); err != nil {
+				return fmt.Errorf("下载重定向地址不受信任 (%s)", host)
+			}
+			finalURL = r.URL.String()
 			return nil
 		},
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		reqCancel()
 		transport.CloseIdleConnections()
-		return nil, fmt.Errorf("访问 GitHub 发行服务失败: %w", err)
+		return nil, "", fmt.Errorf("连接 %s 失败: %w", hostOfURL(rawURL), err)
+	}
+	if finalURL == "" && resp.Request != nil && resp.Request.URL != nil {
+		finalURL = resp.Request.URL.String()
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		resp.Body.Close()
+		reqCancel()
 		transport.CloseIdleConnections()
-		return nil, fmt.Errorf("未找到该仓库的正式版 Release（请确认仓库公开且已发布 v* 标签版本）")
+		return nil, finalURL, fmt.Errorf("未找到该仓库的正式版 Release（HTTP 404）")
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
+		reqCancel()
 		transport.CloseIdleConnections()
-		return nil, fmt.Errorf("GitHub 返回 HTTP %d", resp.StatusCode)
+		return nil, finalURL, fmt.Errorf("%s 返回 HTTP %d", hostOfURL(rawURL), resp.StatusCode)
 	}
-	return &closingBody{ReadCloser: resp.Body, transport: transport}, nil
+	minRate := int64(24 * 1024)
+	if isAPICall || strings.HasSuffix(rawURL, ".dgst") || strings.HasSuffix(rawURL, "SHA256SUMS") {
+		minRate = 0
+	}
+	guarded := newStallWatchReader(resp.Body, reqCancel, 12*time.Second, minRate)
+	return &closingBody{ReadCloser: guarded, transport: transport}, finalURL, nil
+}
+
+func fetchGitHubRelease(ctx context.Context, rawURL string) (io.ReadCloser, error) {
+	candidates := buildGitHubAssetCandidates(rawURL, detectDaePID() == 0)
+	var lastErr error
+	for _, u := range candidates {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		body, _, err := fetchGitHubSingleURL(ctx, u, 95*time.Second)
+		if err == nil {
+			return body, nil
+		}
+		lastErr = err
+		if strings.Contains(err.Error(), "HTTP 404") {
+			return nil, err
+		}
+	}
+	return nil, lastErr
 }
 
 type closingBody struct {
@@ -415,20 +500,34 @@ func (m *Manager) StagePanelUpdate(ctx context.Context, repo, version string) (f
 	defer os.RemoveAll(stageDir)
 
 	candidate := filepath.Join(stageDir, "daed-next.new")
-	dlBody, err := fetchGitHubRelease(ctx, release.assetURL)
-	if err != nil {
-		return nil, err
+	var lastDlErr error
+	downloadedOK := false
+	for _, candURL := range buildGitHubAssetCandidates(release.assetURL, detectDaePID() == 0) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		_ = os.Remove(candidate)
+		dlBody, _, dlErr := fetchGitHubSingleURL(ctx, candURL, 120*time.Second)
+		if dlErr != nil {
+			lastDlErr = dlErr
+			continue
+		}
+		hasher := sha256.New()
+		writeErr := writeSyncedFile(candidate, io.TeeReader(dlBody, hasher), 0o755, panelMaxSize)
+		dlBody.Close()
+		if writeErr != nil {
+			lastDlErr = writeErr
+			continue
+		}
+		if hex.EncodeToString(hasher.Sum(nil)) != expectedDigest {
+			lastDlErr = fmt.Errorf("%s 下载包 SHA-256 校验未通过", hostOfURL(candURL))
+			continue
+		}
+		downloadedOK = true
+		break
 	}
-	hasher := sha256.New()
-	writeErr := writeSyncedFile(candidate, io.TeeReader(dlBody, hasher), 0o755, panelMaxSize)
-	dlBody.Close()
-	if writeErr != nil {
-		return nil, writeErr
-	}
-
-	actualDigest := hex.EncodeToString(hasher.Sum(nil))
-	if actualDigest != expectedDigest {
-		return nil, fmt.Errorf("面板安装包 SHA-256 校验未通过")
+	if !downloadedOK {
+		return nil, fmt.Errorf("下载新版面板失败: %w", lastDlErr)
 	}
 
 	if err := verifyPanelCandidate(candidate, version); err != nil {
