@@ -455,10 +455,8 @@ func TestPanelVersionAndUpdateRepoAndAuthGate(t *testing.T) {
 		t.Fatalf("expected panelVersion %q in bootstrap, got %v", daemon.PanelVersion, boot["panelVersion"])
 	}
 
-	// Unconfigured repo check returns 400 with needRepoConfig
-	chkUnconf := doJSON(t, h, http.MethodGet, "/api/v1/panel/update", nil, nil)
-	if chkUnconf.Code != http.StatusBadRequest || !strings.Contains(chkUnconf.Body.String(), `"needRepoConfig":true`) {
-		t.Fatalf("expected 400 needRepoConfig when repo unset, got %d %s", chkUnconf.Code, chkUnconf.Body.String())
+	if daemon.EffectiveUpdateRepo("") != "skylink9119/DaeStudio" {
+		t.Fatal("missing built-in update repository")
 	}
 
 	// Reject malformed repo

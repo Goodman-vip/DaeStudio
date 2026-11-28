@@ -26,6 +26,8 @@ const chart = new TrafficChart(36);
 let statsTimer = null;
 let statsPending = false;
 let modalLocked = false;
+let overviewResizeObserver = null;
+const expandedOverviewGroups = new Set();
 
 // ============================================================================
 // Lifecycle & Global Bindings
@@ -58,7 +60,7 @@ async function loadBootstrap() {
   try {
     const data = await apiFetch("/api/v1/bootstrap");
     store.state = normalizeState(data.state);
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.0";
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.1";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
@@ -404,6 +406,8 @@ function bindGlobalEvents() {
 }
 
 function renderPage() {
+  overviewResizeObserver?.disconnect();
+  overviewResizeObserver = null;
   const root = document.getElementById("view-root");
   if (!root || !store.state) return;
   switch (store.activeTab) {
@@ -525,6 +529,22 @@ function renderGroupRateHTML(traffic, isAuto) {
   `;
 }
 
+function sharedBackendWarning(nodes) {
+  const counts = new Map();
+  for (const n of nodes) {
+    try {
+      const u = new URL(n.uri || "");
+      if (!['vless:', 'trojan:'].includes(u.protocol) || u.searchParams.get('type')?.toLowerCase() !== 'ws') continue;
+      const host = (u.searchParams.get('host') || u.searchParams.get('sni') || '').trim().toLowerCase();
+      if (!host) continue;
+      const key = `${n.subId || n.subTag || 'manual'}|${host}`;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    } catch (_) {}
+  }
+  if (![...counts.values()].some(n => n > 15)) return '';
+  return '<div class="panel panel-pad" role="note">检测到同一订阅中大量 WebSocket 节点使用相同 Host / SNI，可能共享后端。若使用按请求计费的服务，建议仅启用少量节点、检查所有自动策略组，并将探测间隔设为 300～600 秒。固定一个策略组不会停止其他自动组的探测。</div>';
+}
+
 function renderOverview(root) {
   const st = store.state;
   const s = store.stats;
@@ -586,6 +606,8 @@ function renderOverview(root) {
     <!-- 4-Site Real Connectivity Bar -->
     <div id="ov-conn-bar" class="conn-bar"></div>
 
+    ${sharedBackendWarning(enabledNodes)}
+
     <!-- Strategy Groups Instant Node Selector -->
     ${st.groups
       .map((grp, gIdx) => {
@@ -601,7 +623,7 @@ function renderOverview(root) {
         const epMap = store.stats?.endpointTraffic || {};
 
         return `
-          <div class="panel outbound-panel">
+          <div class="panel outbound-panel" data-fold-group="${escapeHTML(grp.id || grp.name)}">
             <div class="panel-head outbound-head">
               <div class="outbound-title-wrap">
                 <div class="outbound-heading">
@@ -653,7 +675,7 @@ function renderOverview(root) {
                         `;
                       })
                       .join("")}
-                  </div>`
+                  </div><button type="button" class="btn btn-sm hidden" style="margin:0 20px 16px" data-toggle-nodes aria-expanded="false">展开全部节点</button>`
             }
           </div>
         `;
@@ -783,14 +805,37 @@ function renderOverview(root) {
     });
   });
 
-  root.querySelectorAll("[data-outbound-search]").forEach((input) => {
-    input.addEventListener("input", () => {
-      const query = input.value.trim().toLowerCase();
-      for (const card of input.closest(".outbound-panel").querySelectorAll("[data-pick-grp]")) {
-        const hay = card.dataset.searchText || card.textContent.toLowerCase();
-        card.classList.toggle("hidden", !hay.includes(query));
-      }
+  root.querySelectorAll("[data-fold-group]").forEach((panel) => {
+    const grid = panel.querySelector(".selector-grid");
+    if (!grid) return;
+    const toggle = panel.querySelector("[data-toggle-nodes]");
+    const search = panel.querySelector("[data-outbound-search]");
+    const cards = [...grid.querySelectorAll("[data-pick-grp]")];
+    const key = panel.dataset.foldGroup;
+    const refresh = () => {
+      const query = (search?.value || "").trim().toLowerCase();
+      const matches = cards.filter(c => (c.dataset.searchText || "").includes(query));
+      const columns = getComputedStyle(grid).gridTemplateColumns.split(" ").filter(Boolean).length || 1;
+      const limit = columns * 2;
+      const expanded = expandedOverviewGroups.has(key);
+      const visible = new Set(query || expanded ? matches : matches.slice(0, limit));
+      cards.forEach(c => c.classList.toggle("hidden", !visible.has(c)));
+      toggle.classList.toggle("hidden", Boolean(query) || matches.length <= limit);
+      toggle.setAttribute("aria-expanded", String(expanded));
+      toggle.textContent = expanded ? "收起为两行" : `展开全部 ${matches.length} 个节点`;
+    };
+    toggle.addEventListener("click", () => {
+      if (expandedOverviewGroups.has(key)) expandedOverviewGroups.delete(key);
+      else expandedOverviewGroups.add(key);
+      refresh();
     });
+    search?.addEventListener("input", refresh);
+    refresh();
+    if (!overviewResizeObserver) overviewResizeObserver = new ResizeObserver(() => {
+      root.querySelectorAll("[data-fold-group]").forEach(p => p.refreshNodeRows?.());
+    });
+    panel.refreshNodeRows = refresh;
+    overviewResizeObserver.observe(grid);
   });
 
   root.querySelectorAll("[data-pick-grp]").forEach((card) => {
@@ -2960,7 +3005,7 @@ function bindPanelUpdate(container) {
   let latestVersion = "";
   let checkedRepo = "";
 
-  repoBtn?.addEventListener("click", () => openUpdateRepoModal(container));
+
 
   checkBtn?.addEventListener("click", async () => {
     checkBtn.disabled = true;
@@ -2970,9 +3015,7 @@ function bindPanelUpdate(container) {
       statusEl.textContent = "正在查询 DaeStudio 最新版本…";
       const release = await apiFetch("/api/v1/panel/update", { timeoutMs: 25000 });
       if (release.needRepoConfig) {
-        statusEl.textContent = "未配置默认更新仓库，请点击下方「更新源」设置 GitHub 仓库";
-        openUpdateRepoModal(container);
-        return;
+        throw new Error("内置更新仓库不可用，请重新安装官方版本后重试");
       }
       if (release.error) throw new Error(release.error);
       latestVersion = release.latest;
@@ -3291,9 +3334,9 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.0")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.1")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.0")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.1")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>

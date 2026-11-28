@@ -25,8 +25,8 @@ import (
 
 // PanelVersion and DefaultUpdateRepo can be overridden at link time via -ldflags "-X ...".
 var (
-	PanelVersion      = "v2.0.0"
-	DefaultUpdateRepo = ""
+	PanelVersion      = "v2.0.1"
+	DefaultUpdateRepo = "skylink9119/DaeStudio"
 )
 
 const (
@@ -95,7 +95,7 @@ func EffectiveUpdateRepo(stateRepo string) string {
 		strings.EqualFold(repo, previousOfficialRepo) && strings.EqualFold(DefaultUpdateRepo, officialRepo) {
 		stateRepo = ""
 	}
-	for _, candidate := range []string{stateRepo, os.Getenv("DAED_NEXT_REPO"), DefaultUpdateRepo} {
+	for _, candidate := range []string{stateRepo, os.Getenv("DAED_NEXT_REPO"), DefaultUpdateRepo, officialRepo} {
 		if norm, err := NormalizeGitHubRepo(candidate); err == nil && norm != "" {
 			return norm
 		}

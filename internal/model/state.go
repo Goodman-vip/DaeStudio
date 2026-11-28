@@ -21,19 +21,19 @@ type AppState struct {
 }
 
 type GeoDataConfig struct {
-	Preset          string `json:"preset"`                    // loyalsoldier, metacubex, v2fly, custom
-	GeoIPURL        string `json:"geoipUrl,omitempty"`        // custom HTTPS URL when preset == "custom"
-	GeoSiteURL      string `json:"geositeUrl,omitempty"`      // custom HTTPS URL when preset == "custom"
-	GeoIPSumURL     string `json:"geoipSumUrl,omitempty"`     // optional SHA-256 URL when preset == "custom"
-	GeoSiteSumURL   string `json:"geositeSumUrl,omitempty"`   // optional SHA-256 URL when preset == "custom"
-	AutoUpdate      bool   `json:"autoUpdate"`                // enable background scheduled update
-	ScheduleMode    string `json:"scheduleMode"`              // daily, weekly, interval
-	ScheduleTime    string `json:"scheduleTime"`              // HH:MM in local router time (e.g. "04:00")
-	ScheduleWeekday int    `json:"scheduleWeekday"`           // 0=Sun .. 6=Sat (when ScheduleMode == "weekly")
-	IntervalDays    int    `json:"intervalDays"`              // 1..30 days (when ScheduleMode == "interval")
-	LastUpdatedAt   string `json:"lastUpdatedAt,omitempty"`   // RFC3339 timestamp of last successful check/update
-	LastStatus      string `json:"lastStatus,omitempty"`      // ok, error
-	LastMessage     string `json:"lastMessage,omitempty"`     // human-readable summary of last run
+	Preset          string `json:"preset"`                  // loyalsoldier, metacubex, v2fly, custom
+	GeoIPURL        string `json:"geoipUrl,omitempty"`      // custom HTTPS URL when preset == "custom"
+	GeoSiteURL      string `json:"geositeUrl,omitempty"`    // custom HTTPS URL when preset == "custom"
+	GeoIPSumURL     string `json:"geoipSumUrl,omitempty"`   // optional SHA-256 URL when preset == "custom"
+	GeoSiteSumURL   string `json:"geositeSumUrl,omitempty"` // optional SHA-256 URL when preset == "custom"
+	AutoUpdate      bool   `json:"autoUpdate"`              // enable background scheduled update
+	ScheduleMode    string `json:"scheduleMode"`            // daily, weekly, interval
+	ScheduleTime    string `json:"scheduleTime"`            // HH:MM in local router time (e.g. "04:00")
+	ScheduleWeekday int    `json:"scheduleWeekday"`         // 0=Sun .. 6=Sat (when ScheduleMode == "weekly")
+	IntervalDays    int    `json:"intervalDays"`            // 1..30 days (when ScheduleMode == "interval")
+	LastUpdatedAt   string `json:"lastUpdatedAt,omitempty"` // RFC3339 timestamp of last successful check/update
+	LastStatus      string `json:"lastStatus,omitempty"`    // ok, error
+	LastMessage     string `json:"lastMessage,omitempty"`   // human-readable summary of last run
 }
 
 // DefaultGeoDataConfig returns default GeoIP/GeoSite update settings using Loyalsoldier enhanced rules.
@@ -259,7 +259,7 @@ func DefaultState() AppState {
 			SoMarkFromDae:             0,
 			AllowInsecure:             false,
 			AutoConfigKernelParameter: true,
-			CheckInterval:             "30s",
+			CheckInterval:             "300s",
 			CheckTolerance:            "50ms",
 			TcpCheckUrl:               "http://cp.cloudflare.com,1.1.1.1,2606:4700:4700::1111",
 			TcpCheckHttpMethod:        "HEAD",

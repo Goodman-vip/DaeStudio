@@ -386,6 +386,18 @@ func parseClashYAML(raw, subID, subTag string) []model.Node {
 }
 
 func clashProxyToURI(p map[string]string) string {
+	wsHost := p["Host"]
+	if wsHost == "" {
+		wsHost = p["host"]
+	}
+	if wsHost == "" {
+		for key, value := range p {
+			if strings.EqualFold(key, "host") {
+				wsHost = value
+				break
+			}
+		}
+	}
 	tp := strings.ToLower(p["type"])
 	name := p["name"]
 	server := p["server"]
@@ -424,8 +436,8 @@ func clashProxyToURI(p map[string]string) string {
 		if p["path"] != "" {
 			q.Set("path", p["path"])
 		}
-		if p["Host"] != "" {
-			q.Set("host", p["Host"])
+		if wsHost != "" {
+			q.Set("host", wsHost)
 		}
 		if p["grpc-service-name"] != "" {
 			q.Set("serviceName", p["grpc-service-name"])
@@ -462,8 +474,8 @@ func clashProxyToURI(p map[string]string) string {
 		if p["path"] != "" {
 			q.Set("path", p["path"])
 		}
-		if p["Host"] != "" {
-			q.Set("host", p["Host"])
+		if wsHost != "" {
+			q.Set("host", wsHost)
 		}
 		if p["grpc-service-name"] != "" {
 			q.Set("serviceName", p["grpc-service-name"])
@@ -486,7 +498,7 @@ func clashProxyToURI(p map[string]string) string {
 		return fmt.Sprintf("hysteria2://%s@%s:%s?%s#%s", url.QueryEscape(p["password"]), host, port, q.Encode(), url.PathEscape(name))
 	case "vmess":
 		netType := defaultStr(p["network"], "tcp")
-		vmHost := p["Host"]
+		vmHost := wsHost
 		if vmHost == "" {
 			vmHost = sni
 		}
@@ -777,6 +789,3 @@ func normalizeShadowrocketQueryURI(u *url.URL, scheme, host string, port int, na
 	}
 	return fmt.Sprintf("%s://%s%s:%d%s", scheme, userInfo, hostBracketed, port, frag)
 }
-
-
-

@@ -11,7 +11,7 @@
     "soMarkFromDae": 0,
     "allowInsecure": false,
     "autoConfigKernelParameter": true,
-    "checkInterval": "30s",
+    "checkInterval": "300s",
     "checkTolerance": "50ms",
     "tcpCheckUrl": "http://cp.cloudflare.com,1.1.1.1,2606:4700:4700::1111",
     "tcpCheckHttpMethod": "HEAD",
