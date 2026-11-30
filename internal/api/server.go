@@ -91,6 +91,9 @@ func NewServer(statePath, daeBin string, mockMode bool, mgr *daemon.Manager, web
 }
 
 func (s *Server) runStartupEnvBootstrap() {
+	if _, err := os.Stat("/etc/dae/.skip-core-bootstrap"); err == nil {
+		return
+	}
 	bin := strings.TrimSpace(s.daeBin)
 	if bin != "" && bin != "dae" && bin != "/usr/bin/dae" && bin != "/usr/local/bin/dae" {
 		return

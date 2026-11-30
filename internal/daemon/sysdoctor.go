@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -186,7 +187,7 @@ func RunSystemDoctor(daeBin string, mockMode bool) DoctorReport {
 			Status:      "fail",
 			Current:     "缺失 /sys/kernel/btf/vmlinux",
 			Requirement: "CONFIG_DEBUG_INFO_BTF=y",
-			Remediation: "请更换开启了 BTF 支持的 Linux/OpenWrt 内核（推荐 OpenWrt 23.05/24.10+ 或 Linux 5.17+）。",
+			Remediation: "当前固件内核缺少 BTF 支持，无法运行 eBPF 代理，请安装对应内核版本的 vmlinux-btf 补丁包或更换支持 BTF 的固件",
 		})
 	}
 
@@ -278,4 +279,13 @@ func defaultIfEmpty(s, def string) string {
 		return def
 	}
 	return s
+}
+
+func (m *Manager) requireBTF() error {
+	if !m.mockMode && runtime.GOOS == "linux" {
+		if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
+			return errors.New("当前固件内核缺少 BTF 支持，无法运行 eBPF 代理，请安装对应内核版本的 vmlinux-btf 补丁包或更换支持 BTF 的固件")
+		}
+	}
+	return nil
 }

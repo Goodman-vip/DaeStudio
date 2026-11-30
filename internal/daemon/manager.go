@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ import (
 
 // LogEntry represents a structured daemon log line.
 type LogEntry struct {
+	Source  string `json:"source,omitempty"`
 	Time    string `json:"time"`
 	Level   string `json:"level"`
 	Message string `json:"message"`
@@ -208,6 +210,7 @@ start_service() {
 	config_get log_maxbackups "config" "log_maxbackups" "1"
 	config_get log_maxsize "config" "log_maxsize" "5"
 
+	[ -e /sys/kernel/btf/vmlinux ] || return 1
 	[ -x "$PROG" ] || return 1
 	[ -f "$config_file" ] || return 1
 	mkdir -p /var/log/dae
@@ -256,6 +259,7 @@ Wants=network-online.target
 
 [Service]
 Type=notify
+ExecStartPre=/bin/sh -c 'test -e /sys/kernel/btf/vmlinux'
 ExecStart=%s run --disable-timestamp -c %s
 ExecReload=%s reload $MAINPID
 Restart=on-failure
@@ -436,6 +440,10 @@ func (m *Manager) Start(cfg string) error {
 }
 
 func (m *Manager) startCurrentConfig() error {
+	if err := m.requireBTF(); err != nil {
+		return err
+	}
+
 	if m.mockMode {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -893,20 +901,7 @@ func readDaeLogFile(path string, maxLines int, minOffset int64) []LogEntry {
 		if ln == "" {
 			continue
 		}
-		lvl := "info"
-		low := strings.ToLower(ln)
-		if strings.Contains(low, "level=error") || strings.Contains(low, "fatal") {
-			lvl = "error"
-		} else if strings.Contains(low, "level=warn") {
-			lvl = "warn"
-		} else if strings.Contains(low, "level=debug") {
-			lvl = "debug"
-		}
-		out = append(out, LogEntry{
-			Time:    "dae",
-			Level:   lvl,
-			Message: ln,
-		})
+		out = append(out, parseCoreLogLine(ln))
 	}
 	return out
 }
@@ -985,16 +980,13 @@ func (m *Manager) streamLogs(r io.Reader) {
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		line := scanner.Text()
-		lvl := "info"
-		low := strings.ToLower(line)
-		if strings.Contains(low, "err") || strings.Contains(low, "fatal") {
-			lvl = "error"
-		} else if strings.Contains(low, "warn") {
-			lvl = "warn"
-		} else if strings.Contains(low, "debug") {
-			lvl = "debug"
+		entry := parseCoreLogLine(line)
+		m.mu.Lock()
+		m.logs = append(m.logs, entry)
+		if len(m.logs) > m.maxLogs {
+			m.logs = m.logs[len(m.logs)-m.maxLogs:]
 		}
-		m.appendLog(lvl, line)
+		m.mu.Unlock()
 	}
 }
 
@@ -1006,6 +998,7 @@ func (m *Manager) appendLog(level, msg string) {
 
 func (m *Manager) appendLogUnlocked(level, msg string) {
 	entry := LogEntry{
+		Source:  "panel",
 		Time:    time.Now().Format("15:04:05"),
 		Level:   level,
 		Message: msg,
@@ -1017,4 +1010,34 @@ func (m *Manager) appendLogUnlocked(level, msg string) {
 	if m.consoleProgress {
 		fmt.Printf("  [%s] %s\n", strings.ToUpper(level), msg)
 	}
+}
+
+var coreLogLevelPattern = regexp.MustCompile(`(?i)(?:^|[\s\]])(TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|PANIC)(?:[\s\[:]|$)`)
+var coreLogTimePattern = regexp.MustCompile(`^\[([^]]+)\]`)
+
+func parseCoreLogLine(line string) LogEntry {
+	level := "info"
+	low := strings.ToLower(line)
+	if match := coreLogLevelPattern.FindStringSubmatch(line); len(match) > 1 {
+		level = strings.ToLower(match[1])
+	}
+	for _, candidate := range []string{"trace", "debug", "info", "warning", "warn", "error", "fatal", "panic"} {
+		if strings.Contains(low, "level="+candidate) || strings.Contains(low, `"level":"`+candidate+`"`) {
+			level = candidate
+			break
+		}
+	}
+	switch level {
+	case "warning":
+		level = "warn"
+	case "fatal", "panic":
+		level = "error"
+	case "trace":
+		level = "debug"
+	}
+	stamp := "dae"
+	if match := coreLogTimePattern.FindStringSubmatch(line); len(match) > 1 {
+		stamp = match[1]
+	}
+	return LogEntry{Source: "core", Time: stamp, Level: level, Message: line}
 }

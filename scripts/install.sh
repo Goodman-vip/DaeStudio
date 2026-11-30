@@ -121,6 +121,11 @@ if [ -d "$SCRIPT_DIR/runtime" ]; then
     echo "[离线] 内核与数据库已就绪，无需联网下载。"
 fi
 
+if [ -f "$SCRIPT_DIR/uninstall.sh" ]; then
+    mkdir -p /usr/share/daestudio
+    cp "$SCRIPT_DIR/uninstall.sh" /usr/share/daestudio/uninstall.sh
+    chmod 755 /usr/share/daestudio/uninstall.sh
+fi
 # 3. Install for OpenWrt/iStoreOS (procd) vs Generic Linux (systemd)
 if [ -f /etc/openwrt_release ] || [ -f /etc/rc.common ]; then
     echo "[2/5] 识别为 OpenWrt / iStoreOS 系统，正在安装服务与 LuCI 菜单..."
@@ -147,6 +152,7 @@ start_service() {
     config_get log_maxbackups "config" "log_maxbackups" "1"
     config_get log_maxsize "config" "log_maxsize" "5"
 
+    [ -e /sys/kernel/btf/vmlinux ] || return 1
     [ -x "$PROG" ] || return 1
     [ -f "$config_file" ] || return 1
     mkdir -p /var/log/dae
@@ -288,6 +294,7 @@ Wants=network-online.target
 
 [Service]
 Type=notify
+ExecStartPre=/bin/sh -c 'test -e /sys/kernel/btf/vmlinux'
 ExecStart=$DAE_PATH run --disable-timestamp -c /etc/dae/config.dae
 ExecReload=$DAE_PATH reload \$MAINPID
 Restart=on-failure

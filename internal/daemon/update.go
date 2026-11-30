@@ -308,6 +308,9 @@ func (m *Manager) InstallCore(ctx context.Context, version string) (resultErr er
 		}
 	}()
 
+	if err := m.requireBTF(); err != nil {
+		return err
+	}
 	release, err := m.CheckCore(ctx)
 	if err != nil {
 		m.appendLog("error", "查询官方 dae 内核版本失败: "+err.Error())

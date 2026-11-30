@@ -60,7 +60,7 @@ async function loadBootstrap() {
   try {
     const data = await apiFetch("/api/v1/bootstrap");
     store.state = normalizeState(data.state);
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.1";
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.2";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
@@ -144,14 +144,22 @@ function startTelemetryLoop() {
           }
         }
       }
-      if (data.logs) store.logs = data.logs;
+      if (data.logs) {
+        store.logs = data.logs;
+        if (showLogs) { store.logsFetchedAt = new Date(); store.logsFetchError = false; }
+      }
       syncHeader();
       if (store.activeTab === "overview") {
         updateOverviewLiveMetrics();
       } else if (store.activeTab === "system" && store.systemSubTab === "logs") {
         renderLogsListDOM();
       }
-    } catch (_) {}
+    } catch (_) {
+      if (store.activeTab === "system" && store.systemSubTab === "logs") {
+        store.logsFetchError = true;
+        renderLogsListDOM();
+      }
+    }
     finally { statsPending = false; }
   }, 2500);
 }
@@ -603,6 +611,7 @@ function renderOverview(root) {
         : ""
     }
 
+    ${store.doctor?.checks?.some(c => c.id === "btf" && c.status === "fail") ? `<p role="alert" class="panel panel-pad" style="color:var(--err,#b42318);font-weight:700">当前固件内核缺少 BTF 支持，无法运行 eBPF 代理，请安装对应内核版本的 vmlinux-btf 补丁包或更换支持 BTF 的固件</p>` : ""}
     <!-- 4-Site Real Connectivity Bar -->
     <div id="ov-conn-bar" class="conn-bar"></div>
 
@@ -3334,9 +3343,9 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.1")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.2")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.1")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.2")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>
@@ -3451,7 +3460,11 @@ function renderSysLogs(container) {
     <div class="panel">
       <div class="panel-head">
         <div class="toolbar">
-          <span class="panel-title">实时运行日志</span>
+          <span class="panel-title">运行日志</span>
+          <select id="lg-source" class="select select-sm" aria-label="日志来源">
+            <option value="core" ${store.logSource === 'core' ? 'selected' : ''}>dae 内核日志</option>
+            <option value="panel" ${store.logSource === 'panel' ? 'selected' : ''}>面板操作记录</option>
+          </select>
           <select id="lg-lvl" class="select select-sm" style="width:115px;">
             ${["ALL", "info", "warn", "error", "debug"].map((l) => `<option value="${l}" ${store.logLevelFilter === l ? "selected" : ""}>${l === "ALL" ? "全部级别" : l.toUpperCase()}</option>`).join("")}
           </select>
@@ -3459,6 +3472,8 @@ function renderSysLogs(container) {
         </div>
         <button class="btn btn-sm" id="lg-clear">清空日志</button>
       </div>
+      <div class="panel-pad text-muted" style="padding:8px 20px" id="lg-refresh-status" role="status"></div>
+      <div class="panel-pad text-muted" style="padding:8px 20px">每 2.5 秒刷新；内核当前配置级别：${escapeHTML(store.state.global.logLevel || 'warn')}。没有新事件时日志不会增加；上方级别筛选不会改变内核日志级别。</div>
       <div id="lg-box" class="log-box mono"></div>
     </div>
   `;
@@ -3468,6 +3483,12 @@ function renderSysLogs(container) {
   bindGeoDataPanel(container);
   renderLogsListDOM();
 
+  container.querySelector("#lg-source")?.addEventListener("change", (e) => {
+    store.logSource = e.target.value;
+    const box = document.getElementById("lg-box");
+    if (box) { box.innerHTML = ""; delete box.dataset.logContent; }
+    renderLogsListDOM();
+  });
   container.querySelector("#lg-lvl")?.addEventListener("change", (e) => { store.logLevelFilter = e.target.value; renderLogsListDOM(); });
   container.querySelector("#lg-q")?.addEventListener("input", (e) => { store.logSearch = e.target.value; renderLogsListDOM(); });
   container.querySelector("#lg-clear")?.addEventListener("click", async () => {
@@ -3480,13 +3501,19 @@ function renderSysLogs(container) {
 function renderLogsListDOM() {
   const box = document.getElementById("lg-box");
   if (!box) return;
+  const status = document.getElementById("lg-refresh-status");
+  if (status) status.textContent = store.logsFetchError ? "刷新失败，正在自动重试" : store.logsFetchedAt ? `自动刷新 · 最近同步 ${store.logsFetchedAt.toLocaleTimeString()}` : "正在同步内核日志…";
+  const follow = !box.children.length || box.scrollHeight - box.scrollTop - box.clientHeight < 36;
+  const oldScroll = box.scrollTop;
   const q = (store.logSearch || "").toLowerCase();
   const rows = (store.logs || []).filter((l) => {
+    const source = l.source || (l.time === 'dae' ? 'core' : 'panel');
+    if (source !== store.logSource) return false;
     if (store.logLevelFilter !== "ALL" && l.level !== store.logLevelFilter) return false;
     if (q && !`${l.level} ${l.message}`.toLowerCase().includes(q)) return false;
     return true;
   });
-  box.innerHTML =
+  const html =
     rows
       .map(
         (l) => `
@@ -3496,8 +3523,12 @@ function renderLogsListDOM() {
           <span>${escapeHTML(l.message)}</span>
         </div>`
       )
-      .join("") || `<div class="text-muted">暂无日志记录</div>`;
-  box.scrollTop = box.scrollHeight;
+      .join("") || `<div class="text-muted">${store.logSource === 'core' ? '暂无内核日志；请确认内核运行状态及日志级别。' : '暂无面板操作记录'}</div>`;
+  if (box.dataset.logContent !== html) {
+    box.innerHTML = html;
+    box.dataset.logContent = html;
+    box.scrollTop = follow ? box.scrollHeight : oldScroll;
+  }
 }
 
 // ============================================================================

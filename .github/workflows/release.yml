@@ -28,15 +28,38 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
           GH_REPO: ${{ github.repository }}
         run: |
-          VER="v1.0.0"
+          VER="$(sed -n 's/^VERSION ?= //p' Makefile)"
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || exit 1
             VER="$RELEASE_TAG"
           fi
           VERSION="$VER" DEFAULT_REPO="$GH_REPO" make build-all
           DAED_NEXT_VERSION="${VER#v}" sh ./scripts/package_release.sh
+          echo "DAED_NEXT_VERSION=${VER#v}" >> "$GITHUB_ENV"
+      - name: Build verified offline installers
+        run: |
+          python3 scripts/prepare_runtime.py
+          for arch in amd64 arm64; do
+            label="$arch"
+            if [ "$arch" = amd64 ]; then label=x86_64; fi
+            python3 scripts/build_offline_run.py --core-dir dist/core --panel "dist/daed-next-linux-$arch" --arch "$arch" --output "dist/daed-next-offline-$label.run"
+          done
+      - name: Build and verify OpenWrt APKv3 packages
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e DAED_NEXT_VERSION alpine:3.23 sh -ec 'apk add --no-cache python3; python3 scripts/build_apk.py'
+      - name: Build and smoke-test Linux container images
+        run: |
+          docker run --privileged --rm tonistiigi/binfmt --install arm64
+          for arch in amd64 arm64; do
+            image="daestudio:v$DAED_NEXT_VERSION-$arch"
+            docker buildx build --load --platform "linux/$arch" --build-arg "PANEL_ARCH=$arch" -t "$image" .
+            docker run --rm --platform "linux/$arch" "$image" -version | grep -F "v$DAED_NEXT_VERSION"
+            docker run --rm --platform "linux/$arch" --entrypoint /usr/bin/dae "$image" --version
+            docker save "$image" | gzip -1 > "dist/daestudio-docker-$arch.tar.gz"
+          done
           cd dist
-          sha256sum daed-next-linux-* daed-next-openwrt-mipsle *.tar.gz *.ipk *.deb *.run > SHA256SUMS
+          sha256sum daed-next-linux-* daed-next-openwrt-mipsle *.tar.gz *.ipk *.apk *.deb *.run > SHA256SUMS
+          sha256sum ../scripts/uninstall.sh | sed 's|../scripts/||' >> SHA256SUMS
       - name: Check for an existing release
         if: startsWith(github.ref, 'refs/tags/')
         id: release_status
@@ -71,6 +94,10 @@ jobs:
             dist/daed-next-installer-x86_32.tar.gz
             dist/daed-next-installer-arm64.tar.gz
             dist/daed-next-installer-universal.tar.gz
+            dist/luci-app-daestudio_all.ipk
+            dist/*.apk
+            dist/daed-next-offline-*
+            dist/daestudio-docker-*.tar.gz
             dist/SHA256SUMS
             LICENSE
             scripts/install.sh

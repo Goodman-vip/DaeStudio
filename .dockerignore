@@ -1,0 +1,11 @@
+**
+!dist/
+!dist/daed-next-linux-*
+!dist/core/
+!dist/core/dae-linux-arm64
+!dist/core/dae-linux-amd64
+!dist/core/*.dat
+!dist/core/CORE-NOTICE.txt
+!dist/core/DAE-LICENSE
+!dist/core/dae-source.tar.gz
+!LICENSE

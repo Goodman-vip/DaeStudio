@@ -17,7 +17,7 @@ import time
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIST_DIR = os.path.join(ROOT_DIR, "dist")
-VERSION = os.environ.get("DAED_NEXT_VERSION", "2.0.1")
+VERSION = os.environ.get("DAED_NEXT_VERSION", "2.0.2")
 MTIME = int(time.time())
 
 
@@ -144,6 +144,7 @@ start_service() {
     _ = init_bytes
 
     data_entries = [
+        ("usr/share/daestudio/uninstall.sh", open(os.path.join(ROOT_DIR, "scripts/uninstall.sh"), "rb").read(), 0o755),
         ("usr/share/doc/daed-next/LICENSE", open(os.path.join(ROOT_DIR, "LICENSE"), "rb").read(), 0o644),
         ("usr/bin/daed-next", bin_bytes, 0o755),
         ("etc/init.d/daed-next", init_script, 0o755),
@@ -192,6 +193,7 @@ start_service() {
     config_get log_maxbackups "config" "log_maxbackups" "1"
     config_get log_maxsize "config" "log_maxsize" "5"
 
+    [ -e /sys/kernel/btf/vmlinux ] || return 1
     [ -x "$PROG" ] || return 1
     [ -f "$config_file" ] || return 1
     mkdir -p /var/log/dae
@@ -306,6 +308,7 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 """
     data_entries = [
+        ("usr/share/daestudio/uninstall.sh", open(os.path.join(ROOT_DIR, "scripts/uninstall.sh"), "rb").read(), 0o755),
         ("usr/share/doc/daed-next/LICENSE", open(os.path.join(ROOT_DIR, "LICENSE"), "rb").read(), 0o644),
         ("usr/local/bin/daed-next", bin_bytes, 0o755),
         ("lib/systemd/system/daed-next.service", svc_bytes, 0o644),
@@ -341,6 +344,7 @@ Wants=network-online.target
 
 [Service]
 Type=notify
+ExecStartPre=/bin/sh -c 'test -e /sys/kernel/btf/vmlinux'
 ExecStart=/usr/bin/dae run --disable-timestamp -c /etc/dae/config.dae
 ExecReload=/usr/bin/dae reload $MAINPID
 Restart=on-failure
@@ -492,6 +496,26 @@ def main() -> None:
         "all",
         "aarch64 / arm64",
     )
+
+    # Menu-only package for devices running a separately installed panel.
+    luci_dir = os.path.join(ROOT_DIR, "deploy/openwrt/luci")
+    paths = [
+        ("menu.json", "usr/share/luci/menu.d/luci-app-daed-next.json"),
+        ("acl.json", "usr/share/rpcd/acl.d/luci-app-daed-next.json"),
+        ("view.js", "www/luci-static/resources/view/daed-next/main.js"),
+    ]
+    metadata = (
+        f"Package: luci-app-daestudio\nVersion: {VERSION}-1\nArchitecture: all\n"
+        "Depends: luci-base\nConflicts: luci-app-daed-next\nLicense: MIT\n"
+        "Description: LuCI menu for an existing DaeStudio panel\n"
+    ).encode()
+    from pathlib import Path
+    menu_payload = [(dest, (Path(luci_dir) / src).read_bytes(), 0o644) for src, dest in paths]
+    (Path(DIST_DIR) / "luci-app-daestudio_all.ipk").write_bytes(_tar_bytes([
+        ("debian-binary", b"2.0\n", 0o644),
+        ("control.tar.gz", _tar_bytes([("control", metadata, 0o644)]), 0o644),
+        ("data.tar.gz", _tar_bytes(menu_payload), 0o644),
+    ]))
 
     # 4. Debian / Ubuntu / PVE .deb packages
     build_debian_deb(os.path.join(DIST_DIR, f"daed-next_{VERSION}_amd64.deb"), amd64_bin, "amd64")

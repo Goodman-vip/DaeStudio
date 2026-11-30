@@ -10,7 +10,7 @@ export const store = {
   theme: localStorage.getItem("daed_next_theme") || "dark",
 
   state: null,
-  panelVersion: "v2.0.1",
+  panelVersion: "v2.0.2",
   updateRepo: "",
   geoDataStatus: null,
   geoUpdating: false,
@@ -41,6 +41,9 @@ export const store = {
     sortBy: "latency",
   },
   selectedGroupIdx: 0,
+  logSource: "core",
+  logsFetchedAt: null,
+  logsFetchError: false,
   logLevelFilter: "ALL",
   logSearch: "",
 };

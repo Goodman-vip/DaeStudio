@@ -6,6 +6,52 @@
 
 iStoreOS / OpenWrt 用户可以在发行页下载与设备架构匹配的 `.ipk`，通过软件包上传或 iStore 手动安装。发行页也提供 `.run`、Debian / Ubuntu 的 `.deb` 和离线包。
 
+### 路由器离线安装
+
+从同一版 [GitHub Release](https://github.com/skylink9119/DaeStudio/releases/latest) 下载文件，用随附的 `SHA256SUMS` 核对文件名和摘要。
+
+- **iStoreOS / OpenWrt**：选 `daed-next-offline-x86_64.run` 或 `daed-next-offline-arm64.run`。ARM64 包适用于 aarch64_generic、Cortex-A53 和 Cortex-A72 的 64 位固件。上传到 iStore 手动安装，或在 SSH 中执行 `sh /tmp/daed-next-offline-arm64.run`（x86 设备换用 x86_64 文件）。文件包含面板、dae、GeoIP 和 GeoSite。
+- **ImmortalWrt 25.12.2 / APK**：在路由器运行 `apk --print-arch`。从发行页下载架构、版本均匹配的 `daestudio-runtime` 和 `luci-app-daed-next` 两个 APK，上传至同一空目录后执行以下命令。项目独立发行的 APK 需在核对 Release 校验和后使用 `--allow-untrusted`。
+- **已有面板，只补 LuCI 菜单**：使用 opkg 的固件可选择 `luci-app-daestudio_all.ipk`。完整面板包已含同一个菜单。
+
+```sh
+apk --no-network --allow-untrusted add ./daestudio-runtime-*.apk ./luci-app-daed-next-*.apk
+/usr/bin/dae --version
+```
+
+首次使用请在面板选择实际 LAN 网卡、导入节点并保存应用。若面板提示缺少 BTF，请先检查宿主机的 `/sys/kernel/btf/vmlinux`，安装与当前固件内核匹配的 BTF 包或更换固件。
+
+### Docker 安装
+
+适用于支持 BTF 和 eBPF 的 Linux 宿主机。下载与宿主机匹配的镜像压缩包，amd64 示例见下。ARM64 将命令中的 `amd64` 改为 `arm64`。镜像内置 dae 和分流数据库。
+
+```sh
+docker load -i daestudio-docker-amd64.tar.gz
+docker run -d --name daestudio --restart unless-stopped \
+  --privileged --network host --ulimit memlock=-1:-1 \
+  -v /sys/fs/bpf:/sys/fs/bpf -v daestudio-config:/etc/dae \
+  daestudio:v2.0.2-amd64
+```
+
+容器使用宿主网络并有权修改宿主机的网络规则。请先停止同机其他 dae 实例。面板默认监听宿主机 `127.0.0.1:2023`，可通过 SSH 端口转发访问。升级时重新加载镜像并用原配置卷重建容器。删除容器用 `docker rm -f daestudio`，确认丢弃全部配置后再执行 `docker volume rm daestudio-config`。
+
+### 路由器卸载（三种常用场景）
+
+通过 SSH 以 root 身份运行。彻底卸载会永久删除节点、订阅、登录设置和本地快照，请先导出要保留的配置。
+
+| 卸载需求 | 执行方式 |
+| --- | --- |
+| 只卸 dae 内核，保留面板和节点配置 | `sh /usr/share/daestudio/uninstall.sh core` |
+| 只卸面板，保留 dae 和配置 | `sh /usr/share/daestudio/uninstall.sh panel`。通过包管理器安装的也可用 `opkg remove luci-app-daed-next` 或 `apk del luci-app-daed-next`。 |
+| 彻底卸载面板、内核、节点及配置 | `sh /usr/share/daestudio/uninstall.sh purge --yes` |
+
+旧版本缺少本地脚本，或已经单独卸掉面板时，可下载固定版本脚本执行彻底卸载：
+
+```sh
+f="$(mktemp)" && curl -fL https://github.com/skylink9119/DaeStudio/releases/download/v2.0.2/uninstall.sh -o "$f" && sh "$f" purge --yes
+```
+
+
 ---
 
 ## ✨ 相比原版 `daed` 的核心升级亮点
