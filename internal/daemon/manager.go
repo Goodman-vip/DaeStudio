@@ -714,14 +714,23 @@ func (m *Manager) Logs() []LogEntry {
 	m.mu.Unlock()
 
 	fileLogs := readDaeLogFile("/var/log/dae/dae.log", 120, minOff)
+	return mergeRuntimeLogs(fileLogs, internalLogs)
+}
+
+func mergeRuntimeLogs(fileLogs, internalLogs []LogEntry) []LogEntry {
 	if len(fileLogs) == 0 {
 		return internalLogs
 	}
-	combined := append(fileLogs, internalLogs...)
-	if len(combined) > 300 {
-		combined = combined[len(combined)-300:]
+	// Keep the entire current file tail even when the panel history is full.
+	const responseLimit = 300
+	remaining := responseLimit - len(fileLogs)
+	if remaining <= 0 {
+		return fileLogs[len(fileLogs)-responseLimit:]
 	}
-	return combined
+	if len(internalLogs) > remaining {
+		internalLogs = internalLogs[len(internalLogs)-remaining:]
+	}
+	return append(fileLogs, internalLogs...)
 }
 
 func (m *Manager) ClearLogs() {

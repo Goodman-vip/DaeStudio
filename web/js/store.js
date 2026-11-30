@@ -10,7 +10,7 @@ export const store = {
   theme: localStorage.getItem("daed_next_theme") || "dark",
 
   state: null,
-  panelVersion: "v2.0.2",
+  panelVersion: "v2.0.3",
   updateRepo: "",
   geoDataStatus: null,
   geoUpdating: false,

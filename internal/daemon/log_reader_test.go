@@ -43,3 +43,12 @@ func TestCoreLogTailReadsNewLines(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestFullPanelHistoryKeepsLatestCoreLog(t *testing.T) {
+	panel := make([]LogEntry, 400)
+	panel[len(panel)-1].Message = "latest panel event"
+	got := mergeRuntimeLogs([]LogEntry{{Source: "core", Message: "new dae event"}}, panel)
+	if len(got) != 300 || got[0].Message != "new dae event" || got[len(got)-1].Message != "latest panel event" {
+		t.Fatal("full panel history displaced recent events")
+	}
+}
