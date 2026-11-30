@@ -801,6 +801,7 @@ func (s *Server) handleCoreInstall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
 	}
+	_ = os.Remove("/etc/dae/.skip-core-bootstrap")
 	doc := daemon.RunSystemDoctor(s.daeBin, s.mockMode)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":            true,

@@ -55,6 +55,13 @@ jobs:
             docker buildx build --load --platform "linux/$arch" --build-arg "PANEL_ARCH=$arch" -t "$image" .
             docker run --rm --platform "linux/$arch" "$image" -version | grep -F "v$DAED_NEXT_VERSION"
             docker run --rm --platform "linux/$arch" --entrypoint /usr/bin/dae "$image" --version
+            docker run -d --name panel-test --platform "linux/$arch" "$image"
+            for attempt in {1..15}; do
+              if docker exec panel-test wget -q -O /dev/null http://127.0.0.1:2023/; then break; fi
+              sleep 1
+            done
+            docker exec panel-test wget -q -O /dev/null http://127.0.0.1:2023/
+            docker rm -fv panel-test
             docker save "$image" | gzip -1 > "dist/daestudio-docker-$arch.tar.gz"
           done
           cd dist

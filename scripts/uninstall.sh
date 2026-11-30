@@ -17,6 +17,9 @@ if [ "$mode" != core ]; then
     for svc in daed-next daestudio; do stop_service "$svc"; done
     for pkg in luci-i18n-daestudio-zh-cn luci-app-daestudio luci-app-daed-next daed-next; do remove_pkg "$pkg"; done
     rm -f /usr/bin/daed-next /usr/local/bin/daed-next /etc/init.d/daed-next /etc/init.d/daestudio /etc/systemd/system/daed-next.service /usr/libexec/rpcd/luci.daestudio
+    for bindir in /usr/bin /usr/local/bin; do
+        rm -f "$bindir/daed-next.daestudio-previous" "$bindir/daed-next.logfix-previous"
+    done
     for name in daed-next daestudio; do
         rm -f "/usr/share/luci/menu.d/luci-app-$name.json" "/usr/share/rpcd/acl.d/luci-app-$name.json"
         rm -rf "/www/luci-static/resources/view/$name"
@@ -38,13 +41,13 @@ if [ "$mode" != panel ]; then
     if pidof dae >/dev/null; then echo 'dae 尚未退出，停止删除'; exit 1; fi
     remove_pkg daestudio-runtime
     remove_pkg dae
-    rm -f /usr/bin/dae /usr/local/bin/dae /usr/bin/dae.daestudio-previous
+    rm -f /usr/bin/dae /usr/local/bin/dae /usr/bin/dae.daestudio-previous /usr/local/bin/dae.daestudio-previous
     [ ! -e /usr/bin/dae ] || exit 1
     case "$restart_panel" in openwrt) /etc/init.d/daed-next start;; systemd) systemctl start daed-next;; esac
 fi
 if [ "$mode" = purge ]; then
     rm -rf /usr/share/doc/dae /usr/share/doc/daed-next /etc/dae /usr/share/dae /var/log/dae /var/log/daestudio /tmp/daestudio_dl
-    rm -f /etc/config/dae /etc/config/daestudio /etc/init.d/dae /etc/systemd/system/dae.service /usr/bin/daed-next.daestudio-previous /usr/bin/daed-next.logfix-previous
+    rm -f /etc/config/dae /etc/config/daestudio /etc/init.d/dae /etc/systemd/system/dae.service
     rule=/usr/share/nftables.d/chain-post/mangle_prerouting/90-daestudio-bypass.nft
     if [ -f "$rule" ]; then rm -f "$rule"; [ ! -x /etc/init.d/firewall ] || /etc/init.d/firewall reload; fi
 fi
@@ -60,4 +63,5 @@ fi
 if [ "$mode" = purge ]; then
     for path in /etc/dae /usr/share/dae /usr/bin/dae; do [ ! -e "$path" ] || exit 1; done
 fi
+if [ -d /run/systemd/system ]; then systemctl daemon-reload; fi
 echo "卸载完成 ($mode)"
