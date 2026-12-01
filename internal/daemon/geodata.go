@@ -30,8 +30,14 @@ const (
 )
 
 var (
-	geoCgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-	hhmmPattern    = regexp.MustCompile(`^([01][0-9]|2[0-3]):([0-5][0-9])$`)
+	geoCgnatPrefix   = netip.MustParsePrefix("100.64.0.0/10")
+	geoNat64Prefix   = netip.MustParsePrefix("64:ff9b::/96")
+	geoSixToFour     = netip.MustParsePrefix("2002::/16")
+	geoTeredoPrefix  = netip.MustParsePrefix("2001::/32")
+	geoReservedV4    = netip.MustParsePrefix("240.0.0.0/4")
+	geoBenchV4       = netip.MustParsePrefix("198.18.0.0/15")
+	geoIetfProtoV4   = netip.MustParsePrefix("192.0.0.0/24")
+	hhmmPattern      = regexp.MustCompile(`^([01][0-9]|2[0-3]):([0-5][0-9])$`)
 )
 
 // GeoFileStatus describes an on-disk GeoIP or GeoSite database file.
@@ -303,9 +309,16 @@ func IsGeoUpdateDue(cfg model.GeoDataConfig, lastSlotKey string, now time.Time) 
 	loc := now.Location()
 	h, min := parseHHMM(norm.ScheduleTime)
 	todaySlot := time.Date(now.Year(), now.Month(), now.Day(), h, min, 0, 0, loc)
-	slotKey := todaySlot.Format("2006-01-02T15:04")
+	activeSlot := todaySlot
+	if now.Before(todaySlot) {
+		yesterdaySlot := todaySlot.AddDate(0, 0, -1)
+		if !now.Before(yesterdaySlot) && now.Sub(yesterdaySlot) < 90*time.Minute {
+			activeSlot = yesterdaySlot
+		}
+	}
+	slotKey := activeSlot.Format("2006-01-02T15:04")
 
-	if now.Before(todaySlot) || now.Sub(todaySlot) >= 90*time.Minute || lastSlotKey == slotKey {
+	if now.Before(activeSlot) || now.Sub(activeSlot) >= 90*time.Minute || lastSlotKey == slotKey {
 		return false, slotKey
 	}
 
@@ -313,13 +326,13 @@ func IsGeoUpdateDue(cfg model.GeoDataConfig, lastSlotKey string, now time.Time) 
 	if norm.LastUpdatedAt != "" {
 		lastUpdated, _ = time.Parse(time.RFC3339, norm.LastUpdatedAt)
 	}
-	if !lastUpdated.IsZero() && !lastUpdated.Before(todaySlot) {
+	if !lastUpdated.IsZero() && !lastUpdated.Before(activeSlot) {
 		return false, slotKey
 	}
 
 	switch norm.ScheduleMode {
 	case "weekly":
-		if int(now.Weekday()) != norm.ScheduleWeekday {
+		if int(activeSlot.Weekday()) != norm.ScheduleWeekday {
 			return false, slotKey
 		}
 		return true, slotKey
@@ -330,7 +343,7 @@ func IsGeoUpdateDue(cfg model.GeoDataConfig, lastSlotKey string, now time.Time) 
 		localLast := lastUpdated.In(loc)
 		baseSlot := time.Date(localLast.Year(), localLast.Month(), localLast.Day(), h, min, 0, 0, loc)
 		targetSlot := baseSlot.AddDate(0, 0, norm.IntervalDays)
-		return !todaySlot.Before(targetSlot), slotKey
+		return !activeSlot.Before(targetSlot), slotKey
 	default: // "daily"
 		return true, slotKey
 	}
@@ -345,7 +358,13 @@ func isDisallowedGeoAddr(addr netip.Addr) bool {
 		addr.IsLinkLocalMulticast() ||
 		addr.IsMulticast() ||
 		addr.IsUnspecified() ||
-		geoCgnatPrefix.Contains(addr)
+		geoCgnatPrefix.Contains(addr) ||
+		geoNat64Prefix.Contains(addr) ||
+		geoSixToFour.Contains(addr) ||
+		geoTeredoPrefix.Contains(addr) ||
+		geoReservedV4.Contains(addr) ||
+		geoBenchV4.Contains(addr) ||
+		geoIetfProtoV4.Contains(addr)
 }
 
 func validateSafeHTTPSURL(raw string) error {
@@ -450,7 +469,10 @@ func (s *stallWatchReader) Read(p []byte) (int, error) {
 	s.timer.Reset(s.idleTimeout)
 	n, err := s.r.Read(p)
 	s.timer.Stop()
-	if s.stalled.Load() {
+	if err == io.EOF {
+		return n, io.EOF
+	}
+	if err != nil && s.stalled.Load() {
 		return n, fmt.Errorf("下载连接超过 %v 无响应，自动切换备用线路", s.idleTimeout)
 	}
 	if n > 0 {
@@ -784,9 +806,28 @@ func (m *Manager) UpdateGeoData(ctx context.Context, cfg model.GeoDataConfig, ta
 			}
 			actualHex := hex.EncodeToString(hasher.Sum(nil))
 			if expectedHex != "" && actualHex != expectedHex {
-				lastDlErr = fmt.Errorf("%s SHA-256 校验未通过", hostOfURL(dlURL))
-				m.appendLog("warn", fmt.Sprintf("%s 线路 %s SHA-256 不一致，已拒绝并切换备用源", job.name, hostOfURL(dlURL)))
-				continue
+				matchedMirrorSum := false
+				if norm.Preset != "custom" {
+					mirrorSumCtx, mirrorSumCancel := context.WithTimeout(ctx, 10*time.Second)
+					if msReq, msErr := http.NewRequestWithContext(mirrorSumCtx, http.MethodGet, dlURL+".sha256sum", nil); msErr == nil {
+						msReq.Header.Set("User-Agent", "DaeStudio/"+PanelVersion)
+						if msResp, msDoErr := client.Do(msReq); msDoErr == nil {
+							msRaw, msReadErr := io.ReadAll(io.LimitReader(msResp.Body, 8192))
+							msResp.Body.Close()
+							if msResp.StatusCode == http.StatusOK && msReadErr == nil {
+								if parsedMirror, pErr := parseFirstSHA256Hex(string(msRaw)); pErr == nil && parsedMirror == actualHex {
+									matchedMirrorSum = true
+								}
+							}
+						}
+					}
+					mirrorSumCancel()
+				}
+				if !matchedMirrorSum {
+					lastDlErr = fmt.Errorf("%s SHA-256 校验未通过", hostOfURL(dlURL))
+					m.appendLog("warn", fmt.Sprintf("%s 线路 %s SHA-256 不一致，已拒绝并切换备用源", job.name, hostOfURL(dlURL)))
+					continue
+				}
 			}
 			m.appendLog("info", fmt.Sprintf("已通过 %s 完成 %s 下载与 SHA-256 校验", hostOfURL(dlURL), job.name))
 			downloadedOK = true
@@ -837,6 +878,9 @@ func (m *Manager) UpdateGeoData(ctx context.Context, cfg model.GeoDataConfig, ta
 			}
 		}
 	}
+
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 
 	type swappedPair struct {
 		dest   string
@@ -890,6 +934,8 @@ func (m *Manager) UpdateGeoData(ctx context.Context, cfg model.GeoDataConfig, ta
 			}
 			if pid2 := detectDaePID(); pid2 > 0 {
 				_ = m.reloadCurrentConfig(pid2, false)
+			} else {
+				_ = m.startCurrentConfig()
 			}
 			return "", fmt.Errorf("更新后重载 dae 失败，已自动回滚旧版规则库: %w", reloadErr)
 		}

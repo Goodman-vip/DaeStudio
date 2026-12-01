@@ -928,8 +928,12 @@ def parse_node_uri(uri_str: str, sub_id: str, sub_tag: str, seq: int):
             return None
 
     parsed = urllib.parse.urlsplit(uri_str)
+    if scheme not in ("http","https","socks","socks5","ss","ssr","trojan","vless","vmess","hysteria","hysteria2","tuic","juicity","anytls"):
+        return None
+    if scheme in ("http","https") and (parsed.path not in ("","/") or "?" in uri_str.split("#")[0] or (not parsed.username and not parsed.port)):
+        return None
     host = parsed.hostname or ""
-    port = parsed.port or 443
+    port = parsed.port or (80 if scheme == "http" else 443)
     name = urllib.parse.unquote(parsed.fragment or "") or f"{scheme.upper()}-{host}:{port}"
     if not host:
         return None
@@ -1050,7 +1054,10 @@ def parse_subscription_any(raw: str, sub_id: str, sub_tag: str, exclude_re_str: 
     exc_re = re.compile(exclude_re_str) if (exclude_re_str or "").strip() else None
 
     def _flt(arr):
-        return [n for n in arr if not (exc_re and exc_re.search(n["name"]))]
+        nodes = [n for n in arr if not (exc_re and exc_re.search(n["name"]))]
+        if not nodes:
+            raise ValueError("未识别到有效节点或已被排除规则过滤")
+        return nodes
 
     if txt.startswith("{"):
         try:
@@ -1086,19 +1093,9 @@ def parse_subscription_any(raw: str, sub_id: str, sub_tag: str, exclude_re_str: 
     return _flt(nodes), fmt
 
 
-def probe_single_node(node: dict, timeout_sec: float = 2.0) -> dict:
-    host = node.get("address") or ""
-    port = int(node.get("port") or 0)
-    checked_at = now_iso()
-    if not host or port <= 0:
-        return {"id": node["id"], "latencyMs": 0, "alive": False, "checkedAt": checked_at, "error": "invalid address"}
-    t0 = time.perf_counter()
-    try:
-        with socket.create_connection((host, port), timeout=timeout_sec):
-            ms = max(1, int((time.perf_counter() - t0) * 1000))
-            return {"id": node["id"], "latencyMs": ms, "alive": True, "checkedAt": checked_at}
-    except Exception as exc:
-        return {"id": node["id"], "latencyMs": 0, "alive": False, "checkedAt": checked_at, "error": str(exc)}
+def preview_probe(node: dict) -> dict:
+    return {"id": node["id"], "method": "", "status": "unsupported", "alive": False,
+            "latencyMs": 0, "checkedAt": now_iso(), "error": "Python 预览未连接 dae 测速器"}
 
 
 class AppContext:
@@ -1604,22 +1601,10 @@ class DaeStudioHandler(SimpleHTTPRequestHandler):
 
         if path == "/api/v1/nodes/probe":
             want_ids = set(req.get("nodeIds") or [])
-            timeout_sec = max(0.3, min(5.0, (req.get("timeoutMs") or 2000) / 1000.0))
             with self.ctx.lock:
-                targets = [dict(n) for n in (self.ctx.state.get("nodes") or []) if not want_ids or n["id"] in want_ids]
-            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-                results = list(pool.map(lambda item: probe_single_node(item, timeout_sec), targets))
-            res_map = {r["id"]: r for r in results}
-            with self.ctx.lock:
-                for n in self.ctx.state.get("nodes") or []:
-                    if n["id"] in res_map:
-                        r = res_map[n["id"]]
-                        n["latencyMs"] = r["latencyMs"]
-                        n["alive"] = r["alive"]
-                        n["checkedAt"] = r["checkedAt"]
-                self.ctx._save_unlocked(self.ctx.state)
-                nodes_copy = list(self.ctx.state.get("nodes") or [])
-            self._send_json(200, {"ok": True, "results": results, "nodes": nodes_copy})
+                results = [preview_probe(n) for n in self.ctx.state.get("nodes", [])
+                           if not want_ids or n["id"] in want_ids]
+            self._send_json(200, {"ok": True, "results": results})
             return
 
         if path == "/api/v1/config/import":

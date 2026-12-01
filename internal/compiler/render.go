@@ -120,7 +120,11 @@ func matchNodeIndicesForGroup(g model.Group, activeNodes []model.Node) []int {
 		if !hasDynamic && len(manualSet) > 0 {
 			continue
 		}
-		if len(subIDs) > 0 && !subIDs[n.SubID] {
+		source := n.SubID
+		if source == "" {
+			source = "__manual"
+		}
+		if len(subIDs) > 0 && !subIDs[source] {
 			continue
 		}
 		if len(subSet) > 0 && !subSet[n.SubTag] {
@@ -315,6 +319,12 @@ func ValidateOutbounds(st model.AppState) error {
 }
 
 func renderGroupFilter(group model.Group, nodes []model.Node, aliases []string) []string {
+	if group.Mode == "uci" {
+		if group.RawFilterDSL == "" {
+			return nil
+		}
+		return []string{"filter: " + group.RawFilterDSL}
+	}
 	if hasPin(group) {
 		if i, err := selectedNode(group, nodes); err == nil {
 			return []string{fmt.Sprintf("filter: name(%s)", aliases[i])}
@@ -348,7 +358,25 @@ func renderGroupFilter(group model.Group, nodes []model.Node, aliases []string) 
 	for _, idx := range matchedIdxs {
 		tags = append(tags, aliases[idx])
 	}
-	return []string{fmt.Sprintf("filter: name(%s)", strings.Join(tags, ", "))}
+	clause := fmt.Sprintf("name(%s)", strings.Join(tags, ", "))
+	if len(group.Filter.SubIDs) > 0 {
+		sourceOnly := model.Group{Filter: model.GroupFilterRule{SubIDs: group.Filter.SubIDs, ManualNodeTags: group.Filter.ManualNodeTags}}
+		indexes := matchNodeIndicesForGroup(sourceOnly, nodes)
+		if len(indexes) > len(tags) && len(indexes) < len(nodes) {
+			var sourceNames []string
+			for _, i := range indexes {
+				sourceNames = append(sourceNames, aliases[i])
+			}
+			other := group
+			other.Filter.SubIDs = nil
+			var otherNames []string
+			for _, i := range matchNodeIndicesForGroup(other, nodes) {
+				otherNames = append(otherNames, aliases[i])
+			}
+			clause = fmt.Sprintf("name(%s) && name(%s)", strings.Join(sourceNames, ", "), strings.Join(otherNames, ", "))
+		}
+	}
+	return []string{"filter: " + clause}
 }
 
 // RenderRoutingRuleExpr renders a single visual routing rule into dae DSL condition -> outbound.
@@ -383,7 +411,8 @@ func RenderRoutingRuleExpr(r model.RoutingRule) string {
 }
 
 // RenderConfig compiles the full AppState into a standard, well-commented config.dae document.
-func RenderConfig(st model.AppState) string {
+func RenderConfig(st model.AppState) string { return renderConfig(st, nil) }
+func renderConfig(st model.AppState, p *UCIPolicy) string {
 	isDirectFallback := st.DirectWithoutNodes && len(EnabledNodes(st)) == 0
 	st = runtimeState(st)
 	var b strings.Builder
@@ -402,14 +431,14 @@ func RenderConfig(st model.AppState) string {
 	// 1. Global Block
 	g := st.Global
 	b.WriteString("global {\n")
-	if strings.TrimSpace(g.WanInterface) != "" {
-		b.WriteString(fmt.Sprintf("    wan_interface: %s\n", strings.TrimSpace(g.WanInterface)))
+	if wan := sanitizeDSLToken(g.WanInterface); wan != "" {
+		b.WriteString(fmt.Sprintf("    wan_interface: %s\n", wan))
 	}
 	if len(g.LanInterfaces) > 0 {
 		var lans []string
 		for _, l := range g.LanInterfaces {
-			if strings.TrimSpace(l) != "" {
-				lans = append(lans, strings.TrimSpace(l))
+			if clean := sanitizeDSLToken(l); clean != "" {
+				lans = append(lans, clean)
 			}
 		}
 		if len(lans) > 0 {
@@ -420,40 +449,45 @@ func RenderConfig(st model.AppState) string {
 		b.WriteString(fmt.Sprintf("    tproxy_port: %d\n", g.TproxyPort))
 	}
 	b.WriteString(fmt.Sprintf("    tproxy_port_protect: %t\n", g.TproxyPortProtect))
+	if g.SoMarkFromDae == 0 {
+		g.SoMarkFromDae = 256
+	}
 	if g.SoMarkFromDae > 0 {
 		b.WriteString(fmt.Sprintf("    so_mark_from_dae: %d\n", g.SoMarkFromDae))
 	}
-	if g.LogLevel != "" {
-		b.WriteString(fmt.Sprintf("    log_level: %s\n", g.LogLevel))
+	if v := sanitizeDSLToken(g.LogLevel); v != "" {
+		b.WriteString(fmt.Sprintf("    log_level: %s\n", v))
 	}
-	if g.DialMode != "" {
-		b.WriteString(fmt.Sprintf("    dial_mode: %s\n", g.DialMode))
+	if v := sanitizeDSLToken(g.DialMode); v != "" {
+		b.WriteString(fmt.Sprintf("    dial_mode: %s\n", v))
 	}
 	b.WriteString(fmt.Sprintf("    allow_insecure: %t\n", g.AllowInsecure))
 	b.WriteString(fmt.Sprintf("    auto_config_kernel_parameter: %t\n", g.AutoConfigKernelParameter))
-	if g.CheckInterval != "" {
-		b.WriteString(fmt.Sprintf("    check_interval: %s\n", g.CheckInterval))
+	if v := sanitizeDSLToken(g.CheckInterval); v != "" {
+		b.WriteString(fmt.Sprintf("    check_interval: %s\n", v))
 	}
-	if g.CheckTolerance != "" {
-		b.WriteString(fmt.Sprintf("    check_tolerance: %s\n", g.CheckTolerance))
+	if v := sanitizeDSLToken(g.CheckTolerance); v != "" {
+		b.WriteString(fmt.Sprintf("    check_tolerance: %s\n", v))
 	}
 	if g.TcpCheckUrl != "" {
 		b.WriteString(fmt.Sprintf("    tcp_check_url: '%s'\n", escapeSingleQuote(g.TcpCheckUrl)))
 	}
-	if g.TcpCheckHttpMethod != "" {
-		b.WriteString(fmt.Sprintf("    tcp_check_http_method: %s\n", g.TcpCheckHttpMethod))
+	if v := sanitizeDSLToken(g.TcpCheckHttpMethod); v != "" {
+		b.WriteString(fmt.Sprintf("    tcp_check_http_method: %s\n", v))
 	}
 	if g.UdpCheckDns != "" {
 		b.WriteString(fmt.Sprintf("    udp_check_dns: '%s'\n", escapeSingleQuote(g.UdpCheckDns)))
 	}
-	if g.SniffingTimeout != "" {
-		b.WriteString(fmt.Sprintf("    sniffing_timeout: %s\n", g.SniffingTimeout))
+	if v := sanitizeDSLToken(g.SniffingTimeout); v != "" {
+		b.WriteString(fmt.Sprintf("    sniffing_timeout: %s\n", v))
 	}
-	if g.TlsImplementation != "" {
-		b.WriteString(fmt.Sprintf("    tls_implementation: %s\n", g.TlsImplementation))
+	if v := sanitizeDSLToken(g.TlsImplementation); v != "" {
+		b.WriteString(fmt.Sprintf("    tls_implementation: %s\n", v))
 	}
-	if g.TlsImplementation == "utls" && g.UtlsImitate != "" {
-		b.WriteString(fmt.Sprintf("    utls_imitate: %s\n", g.UtlsImitate))
+	if g.TlsImplementation == "utls" {
+		if v := sanitizeDSLToken(g.UtlsImitate); v != "" {
+			b.WriteString(fmt.Sprintf("    utls_imitate: %s\n", v))
+		}
 	}
 	if g.Mptcp {
 		b.WriteString("    mptcp: true\n")
@@ -462,7 +496,13 @@ func RenderConfig(st model.AppState) string {
 	b.WriteString("}\n\n")
 
 	// 2. Subscription Block (subscriptions are fetched & normalized by DaeStudio into node {} for fast offline reload)
-	b.WriteString("subscription {\n}\n\n")
+	b.WriteString("subscription {\n")
+	if p != nil {
+		for _, entry := range p.subscriptions {
+			fmt.Fprintln(&b, "    "+entry)
+		}
+	}
+	b.WriteString("}\n\n")
 
 	// 3. Node Block (all enabled manual + subscription nodes with unique tags)
 	b.WriteString("node {\n")
@@ -474,7 +514,11 @@ func RenderConfig(st model.AppState) string {
 	// 4. DNS Block
 	b.WriteString("dns {\n")
 	if st.DNS.Mode == "dsl" && strings.TrimSpace(st.DNS.RawDSL) != "" {
-		for _, line := range strings.Split(strings.TrimSpace(unwrapBlockBody(st.DNS.RawDSL, "dns")), "\n") {
+		raw := unwrapBlockBody(st.DNS.RawDSL, "dns")
+		if p != nil {
+			raw = p.dnsDSL(raw)
+		}
+		for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
 			b.WriteString("    " + line + "\n")
 		}
 	} else {
@@ -488,8 +532,8 @@ func RenderConfig(st model.AppState) string {
 		for _, up := range st.DNS.Upstreams {
 			tag := sanitizeIdentifier(up.Tag)
 			if tag != "" && strings.TrimSpace(up.URL) != "" {
-				if up.Note != "" {
-					b.WriteString(fmt.Sprintf("        # %s\n", up.Note))
+				if note := sanitizeSingleLine(up.Note); note != "" {
+					b.WriteString(fmt.Sprintf("        # %s\n", note))
 				}
 				b.WriteString(fmt.Sprintf("        %s: '%s'\n", tag, escapeSingleQuote(strings.TrimSpace(up.URL))))
 			}
@@ -497,6 +541,9 @@ func RenderConfig(st model.AppState) string {
 		b.WriteString("    }\n")
 		b.WriteString("    routing {\n")
 		b.WriteString("        request {\n")
+		if p != nil && !p.Proxy && p.Mode == "cn_direct_block_foreign_aaaa" {
+			fmt.Fprintln(&b, "            "+aaaaRule)
+		}
 
 		// Auto-bypass proxy node entry domains via domestic DNS to prevent bootstrap deadlock!
 		directDNSTag := pickDirectDNSTag(st.DNS)
@@ -510,34 +557,51 @@ func RenderConfig(st model.AppState) string {
 		}
 
 		for _, r := range st.DNS.RequestRules {
-			if !r.Enabled || strings.TrimSpace(r.Expr) == "" {
+			expr := sanitizeDSLToken(r.Expr)
+			target := sanitizeDSLToken(r.Target)
+			if expr == "" || target == "" {
 				continue
 			}
-			if r.Comment != "" {
-				b.WriteString(fmt.Sprintf("            # %s\n", r.Comment))
+			if comment := sanitizeSingleLine(r.Comment); comment != "" {
+				b.WriteString(fmt.Sprintf("            # %s\n", comment))
 			}
-			b.WriteString(fmt.Sprintf("            %s -> %s\n", strings.TrimSpace(r.Expr), strings.TrimSpace(r.Target)))
+			if r.Enabled {
+				b.WriteString(fmt.Sprintf("            %s -> %s\n", expr, target))
+			} else {
+				b.WriteString(fmt.Sprintf("            # [Disabled] %s -> %s\n", expr, target))
+			}
 		}
-		reqFb := strings.TrimSpace(st.DNS.RequestFallback)
+		reqFb := sanitizeDSLToken(st.DNS.RequestFallback)
 		if reqFb == "" {
-			reqFb = "googledns"
+			if len(st.DNS.Upstreams) > 0 {
+				reqFb = sanitizeIdentifier(st.DNS.Upstreams[len(st.DNS.Upstreams)-1].Tag)
+			}
+			if reqFb == "" {
+				reqFb = "asis"
+			}
 		}
 		b.WriteString(fmt.Sprintf("            fallback: %s\n", reqFb))
 		b.WriteString("        }\n")
-		if len(st.DNS.ResponseRules) > 0 {
+		respFb := sanitizeDSLToken(st.DNS.ResponseFallback)
+		if respFb == "" {
+			respFb = "accept"
+		}
+		if len(st.DNS.ResponseRules) > 0 || respFb != "accept" {
 			b.WriteString("        response {\n")
 			for _, r := range st.DNS.ResponseRules {
-				if !r.Enabled || strings.TrimSpace(r.Expr) == "" {
+				expr := sanitizeDSLToken(r.Expr)
+				target := sanitizeDSLToken(r.Target)
+				if expr == "" || target == "" {
 					continue
 				}
-				if r.Comment != "" {
-					b.WriteString(fmt.Sprintf("            # %s\n", r.Comment))
+				if comment := sanitizeSingleLine(r.Comment); comment != "" {
+					b.WriteString(fmt.Sprintf("            # %s\n", comment))
 				}
-				b.WriteString(fmt.Sprintf("            %s -> %s\n", strings.TrimSpace(r.Expr), strings.TrimSpace(r.Target)))
-			}
-			respFb := strings.TrimSpace(st.DNS.ResponseFallback)
-			if respFb == "" {
-				respFb = "accept"
+				if r.Enabled {
+					b.WriteString(fmt.Sprintf("            %s -> %s\n", expr, target))
+				} else {
+					b.WriteString(fmt.Sprintf("            # [Disabled] %s -> %s\n", expr, target))
+				}
 			}
 			b.WriteString(fmt.Sprintf("            fallback: %s\n", respFb))
 			b.WriteString("        }\n")
@@ -553,17 +617,20 @@ func RenderConfig(st model.AppState) string {
 			continue
 		}
 		name := sanitizeIdentifier(grp.Name)
+		if grp.Mode == "uci" {
+			name = grp.Name
+		}
 		if name == "" {
 			continue
 		}
-		if grp.Description != "" {
-			b.WriteString(fmt.Sprintf("    # %s\n", grp.Description))
+		if desc := sanitizeSingleLine(grp.Description); desc != "" {
+			b.WriteString(fmt.Sprintf("    # %s\n", desc))
 		}
 		b.WriteString(fmt.Sprintf("    %s {\n", name))
 		for _, fl := range renderGroupFilter(grp, activeNodes, aliases) {
 			b.WriteString("        " + fl + "\n")
 		}
-		policy := strings.TrimSpace(grp.Policy)
+		policy := sanitizeDSLToken(grp.Policy)
 		if policy == "" {
 			policy = "min_moving_avg"
 		}
@@ -578,27 +645,32 @@ func RenderConfig(st model.AppState) string {
 		if grp.TcpCheckUrl != "" {
 			b.WriteString(fmt.Sprintf("        tcp_check_url: '%s'\n", escapeSingleQuote(grp.TcpCheckUrl)))
 		}
-		if grp.TcpCheckHttpMethod != "" {
-			b.WriteString(fmt.Sprintf("        tcp_check_http_method: %s\n", grp.TcpCheckHttpMethod))
+		if v := sanitizeDSLToken(grp.TcpCheckHttpMethod); v != "" {
+			b.WriteString(fmt.Sprintf("        tcp_check_http_method: %s\n", v))
 		}
 		if grp.UdpCheckDns != "" {
 			b.WriteString(fmt.Sprintf("        udp_check_dns: '%s'\n", escapeSingleQuote(grp.UdpCheckDns)))
 		}
-		if grp.CheckInterval != "" {
-			b.WriteString(fmt.Sprintf("        check_interval: %s\n", grp.CheckInterval))
+		if v := sanitizeDSLToken(grp.CheckInterval); v != "" {
+			b.WriteString(fmt.Sprintf("        check_interval: %s\n", v))
 		}
-		if grp.CheckTolerance != "" {
-			b.WriteString(fmt.Sprintf("        check_tolerance: %s\n", grp.CheckTolerance))
+		if v := sanitizeDSLToken(grp.CheckTolerance); v != "" {
+			b.WriteString(fmt.Sprintf("        check_tolerance: %s\n", v))
 		}
 		b.WriteString("    }\n")
 	}
 	b.WriteString("}\n\n")
 
 	// 6. Routing Block
-	b.WriteString("routing {\n")
+	b.WriteString("routing {\n    " + ProbeDirectRule + "\n")
+	if p != nil && !p.Proxy {
+		fmt.Fprintln(&b, "    "+ipv6Direct)
+	}
 	if st.Routing.Mode == "dsl" && strings.TrimSpace(st.Routing.RawDSL) != "" {
 		for _, line := range strings.Split(strings.TrimSpace(unwrapBlockBody(st.Routing.RawDSL, "routing")), "\n") {
-			b.WriteString("    " + line + "\n")
+			if strings.TrimSpace(line) != ProbeDirectRule {
+				b.WriteString("    " + line + "\n")
+			}
 		}
 	} else {
 		if len(nodeDomains) > 0 {
@@ -614,8 +686,8 @@ func RenderConfig(st model.AppState) string {
 			if expr == "" {
 				continue
 			}
-			if r.Name != "" {
-				b.WriteString(fmt.Sprintf("    # %s\n", r.Name))
+			if rName := sanitizeSingleLine(r.Name); rName != "" {
+				b.WriteString(fmt.Sprintf("    # %s\n", rName))
 			}
 			if r.Enabled {
 				b.WriteString("    " + expr + "\n")
@@ -623,7 +695,7 @@ func RenderConfig(st model.AppState) string {
 				b.WriteString("    # [Disabled] " + expr + "\n")
 			}
 		}
-		fb := strings.TrimSpace(st.Routing.Fallback)
+		fb := sanitizeDSLToken(st.Routing.Fallback)
 		if fb == "" {
 			fb = "direct"
 		}
@@ -633,6 +705,8 @@ func RenderConfig(st model.AppState) string {
 
 	return b.String()
 }
+
+var validDNSHostRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$`)
 
 func collectNodeServerDomains(nodes []model.Node) []string {
 	seen := map[string]bool{}
@@ -645,7 +719,10 @@ func collectNodeServerDomains(nodes []model.Node) []string {
 		if net.ParseIP(addr) != nil {
 			continue
 		}
-		low := strings.ToLower(addr)
+		low := strings.ToLower(strings.TrimSuffix(addr, "."))
+		if len(low) > 253 || !validDNSHostRe.MatchString(low) {
+			continue
+		}
 		if !seen[low] {
 			seen[low] = true
 			domains = append(domains, low)
@@ -655,30 +732,61 @@ func collectNodeServerDomains(nodes []model.Node) []string {
 }
 
 func pickDirectDNSTag(dns model.DNSConfig) string {
+	validUpstreams := map[string]bool{}
+	for _, u := range dns.Upstreams {
+		if tag := sanitizeIdentifier(u.Tag); tag != "" && strings.TrimSpace(u.URL) != "" {
+			validUpstreams[tag] = true
+		}
+	}
 	for _, r := range dns.RequestRules {
-		if strings.Contains(r.Expr, "geosite:cn") && r.Target != "" && r.Target != "reject" {
-			return sanitizeIdentifier(r.Target)
+		if !r.Enabled {
+			continue
+		}
+		target := sanitizeIdentifier(r.Target)
+		if strings.Contains(r.Expr, "geosite:cn") && target != "" && validUpstreams[target] {
+			return target
 		}
 	}
 	for _, u := range dns.Upstreams {
+		tag := sanitizeIdentifier(u.Tag)
+		if !validUpstreams[tag] {
+			continue
+		}
 		low := strings.ToLower(u.Tag + " " + u.URL)
 		if strings.Contains(low, "cn") || strings.Contains(low, "ali") || strings.Contains(low, "223.5.5.5") || strings.Contains(low, "119.29.29.29") || strings.Contains(low, "dnspod") {
-			return sanitizeIdentifier(u.Tag)
+			return tag
 		}
 	}
 	for _, u := range dns.Upstreams {
-		if u.Tag != dns.RequestFallback {
-			return sanitizeIdentifier(u.Tag)
+		tag := sanitizeIdentifier(u.Tag)
+		if validUpstreams[tag] && u.Tag != dns.RequestFallback {
+			return tag
 		}
 	}
-	if len(dns.Upstreams) > 0 {
-		return sanitizeIdentifier(dns.Upstreams[0].Tag)
+	for _, u := range dns.Upstreams {
+		if tag := sanitizeIdentifier(u.Tag); validUpstreams[tag] {
+			return tag
+		}
 	}
 	return ""
 }
 
+func sanitizeSingleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
+}
+
+func sanitizeDSLToken(s string) string {
+	s = strings.NewReplacer("\r", "", "\n", "", "{", "", "}", "", ";", "").Replace(s)
+	return strings.TrimSpace(s)
+}
+
 func escapeSingleQuote(s string) string {
-	return strings.ReplaceAll(s, "'", "\\'")
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	return strings.ReplaceAll(s, `'`, `\'`)
 }
 
 func sanitizeIdentifier(s string) string {

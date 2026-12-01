@@ -6,11 +6,10 @@ export const store = {
   probing: false,
   checkingConn: false,
   connectivity: null,
-  token: localStorage.getItem("daed_next_token") || "",
-  theme: localStorage.getItem("daed_next_theme") || "dark",
+  token: (() => { try { return localStorage.getItem("daed_next_token") || ""; } catch { return ""; } })(),
 
   state: null,
-  panelVersion: "v2.0.3",
+  panelVersion: "v2.0.4",
   updateRepo: "",
   geoDataStatus: null,
   geoUpdating: false,
@@ -52,6 +51,7 @@ const IF_MATCH_ENDPOINTS = new Set([
   "/api/v1/state",
   "/api/v1/auth/update",
   "/api/v1/core/update",
+  "/api/v1/core/admin",
   "/api/v1/panel/repo",
   "/api/v1/panel/update",
   "/api/v1/geodata/config",
@@ -64,7 +64,6 @@ const IF_MATCH_ENDPOINTS = new Set([
   "/api/v1/subscriptions/parse",
   "/api/v1/nodes/import",
   "/api/v1/nodes/save",
-  "/api/v1/nodes/probe",
 ]);
 
 export async function apiFetch(path, options = {}) {
@@ -189,4 +188,41 @@ export function escapeHTML(str) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+export function setStoredToken(token) {
+  try {
+    if (token) localStorage.setItem("daed_next_token", token);
+    else localStorage.removeItem("daed_next_token");
+  } catch (_) {}
+}
+
+export function safeExternalURL(raw) {
+  const s = String(raw || "").trim();
+  return /^https?:\/\//i.test(s) ? s : "";
+}
+
+export async function copyTextSafe(text) {
+  const str = String(text ?? "");
+  if (navigator.clipboard && window.isSecureContext) {
+    try {
+      await navigator.clipboard.writeText(str);
+      return true;
+    } catch (_) {}
+  }
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = str;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch (_) {
+    return false;
+  }
 }

@@ -193,7 +193,15 @@ func RunSystemDoctor(daeBin string, mockMode bool) DoctorReport {
 
 	// 3. bpffs mount
 	mounts, _ := os.ReadFile("/proc/mounts")
-	if strings.Contains(string(mounts), "/sys/fs/bpf") {
+	bpffsMounted := false
+	for _, line := range strings.Split(string(mounts), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 3 && fields[1] == "/sys/fs/bpf" && fields[2] == "bpf" {
+			bpffsMounted = true
+			break
+		}
+	}
+	if bpffsMounted {
 		rep.Checks = append(rep.Checks, CheckItem{
 			ID:          "bpffs",
 			Title:       "BPF 文件系统 (/sys/fs/bpf)",
@@ -206,7 +214,7 @@ func RunSystemDoctor(daeBin string, mockMode bool) DoctorReport {
 		rep.Checks = append(rep.Checks, CheckItem{
 			ID:          "bpffs",
 			Title:       "BPF 文件系统 (/sys/fs/bpf)",
-			Status:      "warn",
+			Status:      "fail",
 			Current:     "未挂载",
 			Requirement: "bpffs mounted on /sys/fs/bpf",
 			Remediation: "执行 `mount -t bpf bpf /sys/fs/bpf` 或在 LXC 容器配置中允许挂载 bpf 文件系统。",

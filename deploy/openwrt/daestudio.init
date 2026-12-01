@@ -1,0 +1,9 @@
+#!/bin/sh /etc/rc.common
+# Compatibility entry for invoking the panel's transactional config generator.
+EXTRA_COMMANDS="generate_dae_config"
+generate_dae_config() {
+	/etc/init.d/daed-next reload
+}
+reload() {
+	generate_dae_config
+}

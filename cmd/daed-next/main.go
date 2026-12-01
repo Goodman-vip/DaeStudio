@@ -14,9 +14,38 @@ import (
 	daednext "daed-next"
 	"daed-next/internal/api"
 	"daed-next/internal/daemon"
+	"daed-next/internal/openclash"
+	"daed-next/internal/prober"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "-entry-probe" {
+		if err := prober.RunEntryWorker(os.Stdin, os.Stdout); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "-reload-uci" {
+		if err := api.RequestUCIReload(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	if len(os.Args) == 2 && os.Args[1] == "-install-openwrt-files" {
+		if err := daednext.InstallOpenWrtFiles(); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	if len(os.Args) > 1 && os.Args[1] == "-openclash-rpc" {
+		if err := openclash.RPC(os.Args[2:], os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	listen := flag.String("listen", ":2023", "HTTP listen address (default :2023, compatible with daed)")
 	dataDir := flag.String("data", "/etc/dae/daed-next", "Directory for DaeStudio state & snapshots")
 	configPath := flag.String("config", "/etc/dae/config.dae", "Target config.dae file path")
@@ -84,6 +113,11 @@ func main() {
 	fmt.Printf("  Config File : %s\n", *configPath)
 	fmt.Printf("============================================================\n")
 
+	if !*mock {
+		if err := srv.ServeUCIReload(); err != nil {
+			log.Fatalf("UCI 控制入口: %v", err)
+		}
+	}
 	httpServer := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
 	if err := httpServer.ListenAndServe(); err != nil {
 		log.Fatalf("server error: %v", err)

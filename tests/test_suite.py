@@ -195,10 +195,9 @@ proxies:
         probe_res = self._api("/api/v1/nodes/probe", {"nodeIds": local_nodes, "timeoutMs": 800})
         self.assertTrue(probe_res["ok"])
         self.assertEqual(len(probe_res["results"]), len(local_nodes))
-        if self.use_tcp:
-            for r in probe_res["results"]:
-                self.assertTrue(r["alive"])
-                self.assertGreaterEqual(r["latencyMs"], 1)
+        for r in probe_res["results"]:
+            self.assertFalse(r["alive"])
+            self.assertEqual(r["status"], "unsupported")
 
     def test_04_bidirectional_routing_dsl_and_snapshots_and_import(self):
         dsl = """

@@ -79,6 +79,7 @@ type Manager struct {
 	consoleProgress bool
 	geoMu           sync.Mutex
 	geoUpdating     bool
+	opMu            sync.Mutex
 }
 
 func NewManager(daeBin, configPath string, forceMock bool) *Manager {
@@ -225,7 +226,12 @@ start_service() {
 
 reload_service() {
 	local pid
-	pid="$(pgrep -f "^$PROG run" | head -n1)"
+	if command -v pgrep >/dev/null 2>&1; then
+		pid="$(pgrep -f "^$PROG run" | head -n1)"
+	fi
+	if [ -z "$pid" ] && command -v pidof >/dev/null 2>&1; then
+		pid="$(pidof dae | awk '{print $1}')"
+	fi
 	if [ -n "$pid" ]; then
 		"$PROG" reload "$pid"
 	else
@@ -240,8 +246,11 @@ reload_service() {
 			m.appendLog("info", "已自动补齐 OpenWrt /etc/init.d/dae 自启服务脚本")
 		}
 
-		uciBytes, readErr := os.ReadFile("/etc/config/dae")
-		if readErr != nil || !strings.Contains(string(uciBytes), "config dae 'config'") {
+		_, statErr := os.Lstat("/etc/config/dae")
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return statErr
+		}
+		if os.IsNotExist(statErr) {
 			uciCfg := fmt.Sprintf("config dae 'config'\n\toption enabled '1'\n\toption config_file '%s'\n\toption log_maxbackups '1'\n\toption log_maxsize '5'\n", m.configPath)
 			if err := WritePrivateFile("/etc/config/dae", []byte(uciCfg)); err != nil {
 				return fmt.Errorf("自动创建 /etc/config/dae 失败: %w", err)
@@ -339,6 +348,53 @@ func runCommand(limit time.Duration, name string, args ...string) ([]byte, error
 }
 
 func (m *Manager) Validate(cfg string) (bool, string) {
+	path, err := m.stageConfig(cfg)
+	if err != nil {
+		return false, err.Error()
+	}
+	defer os.Remove(path)
+	return m.validateStaged(cfg, path)
+}
+func (m *Manager) configTarget() (string, error) {
+	info, err := os.Lstat(m.configPath)
+	if os.IsNotExist(err) {
+		return m.configPath, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return filepath.EvalSymlinks(m.configPath)
+	}
+	return m.configPath, nil
+}
+func (m *Manager) stageConfig(cfg string) (string, error) {
+	target, e := m.configTarget()
+	if e != nil {
+		return "", e
+	}
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return "", err
+	}
+	file, e := os.CreateTemp(dir, ".daestudio-validate-*.dae")
+	if e != nil {
+		return "", e
+	}
+	if _, e = file.WriteString(cfg); e == nil {
+		e = file.Sync()
+	}
+	closeErr := file.Close()
+	if e == nil {
+		e = closeErr
+	}
+	if e != nil {
+		os.Remove(file.Name())
+		return "", e
+	}
+	return file.Name(), nil
+}
+func (m *Manager) validateStaged(cfg, path string) (bool, string) {
 	errs := compiler.ValidateSyntax(cfg)
 	if len(errs) > 0 {
 		msg := strings.Join(errs, "\n")
@@ -357,24 +413,7 @@ func (m *Manager) Validate(cfg string) (bool, string) {
 		return false, msg
 	}
 
-	dir := filepath.Dir(m.configPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return false, err.Error()
-	}
-	f, err := os.CreateTemp(dir, ".daestudio-validate-*.dae")
-	if err != nil {
-		return false, err.Error()
-	}
-	defer os.Remove(f.Name())
-	if _, err := f.WriteString(cfg); err != nil {
-		f.Close()
-		return false, err.Error()
-	}
-	if err := f.Close(); err != nil {
-		return false, err.Error()
-	}
-
-	out, err := runCommand(45*time.Second, binPath, "validate", "-c", f.Name())
+	out, err := runCommand(45*time.Second, binPath, "validate", "-c", path)
 	outputStr := strings.TrimSpace(string(out))
 	if err != nil {
 		msg := err.Error()
@@ -394,7 +433,15 @@ func (m *Manager) Validate(cfg string) (bool, string) {
 // ApplyConfig validates before publishing the candidate and restores the prior
 // on-disk file if the core rejects the operation. A single writer calls it.
 func (m *Manager) ApplyConfig(cfg string, apply, abortConnections bool) error {
-	ok, msg := m.Validate(cfg)
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	staged, e := m.stageConfig(cfg)
+	if e != nil {
+		return e
+	}
+	defer os.Remove(staged)
+	ok, msg := m.validateStaged(cfg, staged)
 	if !ok {
 		return fmt.Errorf("配置校验未通过: %s", msg)
 	}
@@ -403,7 +450,14 @@ func (m *Manager) ApplyConfig(cfg string, apply, abortConnections bool) error {
 		return err
 	}
 	hadPrevious := err == nil
-	if err := m.WriteConfigFile(cfg); err != nil {
+	target, e := m.configTarget()
+	if e != nil {
+		return e
+	}
+	if e := os.Chmod(staged, 0600); e != nil {
+		return e
+	}
+	if err := os.Rename(staged, target); err != nil {
 		return err
 	}
 	if !apply {
@@ -413,7 +467,9 @@ func (m *Manager) ApplyConfig(cfg string, apply, abortConnections bool) error {
 	if m.mockMode {
 		return m.startCurrentConfig()
 	}
+	wasRunning := false
 	if pid := detectDaePID(); pid > 0 {
+		wasRunning = true
 		err = m.reloadCurrentConfig(pid, abortConnections)
 	} else {
 		err = m.startCurrentConfig()
@@ -430,6 +486,9 @@ func (m *Manager) ApplyConfig(cfg string, apply, abortConnections bool) error {
 	}
 	if rollbackErr != nil {
 		return errors.Join(err, fmt.Errorf("恢复上一份配置失败: %w", rollbackErr))
+	}
+	if wasRunning && hadPrevious && detectDaePID() == 0 {
+		_ = m.startCurrentConfig()
 	}
 	m.appendLog("warn", "应用失败，已恢复上一份配置文件")
 	return fmt.Errorf("%w（已恢复上一份配置文件）", err)
@@ -506,12 +565,12 @@ func (m *Manager) startCurrentConfig() error {
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	cmd := exec.Command(binPath, "run", "-c", m.configPath)
 	stdout, _ := cmd.StdoutPipe()
 	stderr, _ := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
 		m.appendLogUnlocked("error", "启动 dae 失败: "+err.Error())
+		m.mu.Unlock()
 		return err
 	}
 
@@ -521,11 +580,26 @@ func (m *Manager) startCurrentConfig() error {
 	m.startedAt = time.Now()
 	m.lastReloadedAt = time.Now().Format(time.RFC3339)
 	m.appendLogUnlocked("info", fmt.Sprintf("dae 核心进程已启动 (PID=%d)", m.pid))
+	m.mu.Unlock()
 	flushSystemDNSCache()
 
-	go m.streamLogs(stdout)
-	go m.streamLogs(stderr)
+	var ioWG sync.WaitGroup
+	if stdout != nil {
+		ioWG.Add(1)
+		go func() {
+			defer ioWG.Done()
+			m.streamLogs(stdout)
+		}()
+	}
+	if stderr != nil {
+		ioWG.Add(1)
+		go func() {
+			defer ioWG.Done()
+			m.streamLogs(stderr)
+		}()
+	}
 	go func() {
+		ioWG.Wait()
 		err := cmd.Wait()
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -559,8 +633,11 @@ func (m *Manager) Stop() error {
 	m.mu.Unlock()
 
 	if _, err := os.Stat("/etc/init.d/dae"); err == nil {
-		_, _ = runCommand(5*time.Second, "uci", "set", "dae.config.enabled=0")
-		_, _ = runCommand(5*time.Second, "uci", "commit", "dae")
+		for _, args := range [][]string{{"set", "dae.config.enabled=0"}, {"commit", "dae"}} {
+			if out, e := runCommand(5*time.Second, "uci", args...); e != nil {
+				return fmt.Errorf("停用 dae: %w %s", e, out)
+			}
+		}
 		if out, err := runCommand(15*time.Second, "/etc/init.d/dae", "stop"); err != nil {
 			m.appendLog("warn", fmt.Sprintf("执行 init.d stop 返回异常: %v %s", err, strings.TrimSpace(string(out))))
 		}
@@ -577,7 +654,7 @@ func (m *Manager) Stop() error {
 		}
 	}
 	stillRunning := true
-	for i := 0; i < 12; i++ {
+	for i := 0; i < 40; i++ {
 		if detectDaePID() == 0 {
 			stillRunning = false
 			break
@@ -710,10 +787,14 @@ func (m *Manager) Logs() []LogEntry {
 	m.mu.Lock()
 	internalLogs := make([]LogEntry, len(m.logs))
 	copy(internalLogs, m.logs)
-	minOff := m.logMinOffset
+	ownStream := m.cmd != nil && m.running
+	mock := m.mockMode
 	m.mu.Unlock()
 
-	fileLogs := readDaeLogFile("/var/log/dae/dae.log", 120, minOff)
+	if mock || ownStream {
+		return internalLogs
+	}
+	fileLogs := CoreLogTail()
 	return mergeRuntimeLogs(fileLogs, internalLogs)
 }
 
@@ -724,6 +805,9 @@ func mergeRuntimeLogs(fileLogs, internalLogs []LogEntry) []LogEntry {
 	// Keep the entire current file tail even when the panel history is full.
 	const responseLimit = 300
 	remaining := responseLimit - len(fileLogs)
+	if remaining < 1 && len(internalLogs) > 0 {
+		return append(fileLogs, internalLogs...)
+	}
 	if remaining <= 0 {
 		return fileLogs[len(fileLogs)-responseLimit:]
 	}
@@ -733,18 +817,28 @@ func mergeRuntimeLogs(fileLogs, internalLogs []LogEntry) []LogEntry {
 	return append(fileLogs, internalLogs...)
 }
 
-func (m *Manager) ClearLogs() {
-	var nextOffset int64
-	if runtime.GOOS == "linux" {
-		if st, err := os.Stat("/var/log/dae/dae.log"); err == nil {
-			nextOffset = st.Size()
+const coreLogPath = "/var/log/dae/dae.log"
+
+func (m *Manager) ClearLogs() error {
+	if !m.mockMode {
+		m.mu.Lock()
+		stream := m.cmd != nil && m.running
+		m.mu.Unlock()
+		if err := func() error {
+			if stream {
+				return nil
+			}
+			return truncateCoreLog()
+		}(); err != nil {
+			return err
 		}
 	}
 	m.mu.Lock()
 	m.logs = nil
-	m.logMinOffset = nextOffset
+	m.logMinOffset = 0
 	m.appendLogUnlocked("info", "面板日志缓冲区已清空")
 	m.mu.Unlock()
+	return nil
 }
 
 func (m *Manager) sampleBandwidthUnlocked() (int64, int64) {
@@ -876,45 +970,6 @@ func detectActiveConns(running, mock bool, seq int64) int {
 	return 0
 }
 
-func readDaeLogFile(path string, maxLines int, minOffset int64) []LogEntry {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	// Read only the tail 64KB of the log file (and never before minOffset after ClearLogs) to avoid sparse NUL holes
-	if st, statErr := f.Stat(); statErr == nil {
-		start := int64(0)
-		if minOffset > 0 && st.Size() >= minOffset {
-			start = minOffset
-		}
-		if st.Size()-start > 65536 {
-			start = st.Size() - 65536
-		}
-		if start > 0 {
-			_, _ = f.Seek(start, io.SeekStart)
-		}
-	}
-	b, err := io.ReadAll(f)
-	if err != nil || len(b) == 0 {
-		return nil
-	}
-	cleanStr := strings.ReplaceAll(string(b), "\x00", "")
-	lines := strings.Split(strings.TrimSpace(cleanStr), "\n")
-	if len(lines) > maxLines {
-		lines = lines[len(lines)-maxLines:]
-	}
-	out := make([]LogEntry, 0, len(lines))
-	for _, ln := range lines {
-		ln = strings.TrimSpace(ln)
-		if ln == "" {
-			continue
-		}
-		out = append(out, parseCoreLogLine(ln))
-	}
-	return out
-}
-
 func readLinuxNetDev() (int64, int64, bool) {
 	b, err := os.ReadFile("/proc/net/dev")
 	if err != nil {
@@ -986,16 +1041,25 @@ func (m *Manager) streamLogs(r io.Reader) {
 	if r == nil {
 		return
 	}
-	scanner := bufio.NewScanner(r)
-	for scanner.Scan() {
-		line := scanner.Text()
-		entry := parseCoreLogLine(line)
-		m.mu.Lock()
-		m.logs = append(m.logs, entry)
-		if len(m.logs) > m.maxLogs {
-			m.logs = m.logs[len(m.logs)-m.maxLogs:]
+	br := bufio.NewReaderSize(r, 16*1024)
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			clean := strings.TrimRight(line, "\r\n")
+			if len(clean) > 4096 {
+				clean = clean[:4096] + "…"
+			}
+			entry := parseCoreLogLine(clean)
+			m.mu.Lock()
+			m.logs = append(m.logs, entry)
+			if len(m.logs) > m.maxLogs {
+				m.logs = m.logs[len(m.logs)-m.maxLogs:]
+			}
+			m.mu.Unlock()
 		}
-		m.mu.Unlock()
+		if err != nil {
+			break
+		}
 	}
 }
 
@@ -1022,9 +1086,12 @@ func (m *Manager) appendLogUnlocked(level, msg string) {
 }
 
 var coreLogLevelPattern = regexp.MustCompile(`(?i)(?:^|[\s\]])(TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|PANIC)(?:[\s\[:]|$)`)
-var coreLogTimePattern = regexp.MustCompile(`^\[([^]]+)\]`)
+var coreLogTimePattern = regexp.MustCompile(`^\[(\d{4}-\d{2}-\d{2}[ T][^]]+)\]`)
+var logANSI = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+var leadingCoreLevel = regexp.MustCompile(`(?i)^\[?(?:trace|debug|info|warning|warn|error|fatal|panic)\]?(:|\s|$)\s*`)
 
 func parseCoreLogLine(line string) LogEntry {
+	line = logANSI.ReplaceAllString(line, "")
 	level := "info"
 	low := strings.ToLower(line)
 	if match := coreLogLevelPattern.FindStringSubmatch(line); len(match) > 1 {
@@ -1047,6 +1114,8 @@ func parseCoreLogLine(line string) LogEntry {
 	stamp := "dae"
 	if match := coreLogTimePattern.FindStringSubmatch(line); len(match) > 1 {
 		stamp = match[1]
+		line = strings.TrimSpace(line[len(match[0]):])
+		line = leadingCoreLevel.ReplaceAllString(line, "")
 	}
 	return LogEntry{Source: "core", Time: stamp, Level: level, Message: line}
 }

@@ -17,6 +17,7 @@ if [ "$mode" != core ]; then
     for svc in daed-next daestudio; do stop_service "$svc"; done
     for pkg in luci-i18n-daestudio-zh-cn luci-app-daestudio luci-app-daed-next daed-next; do remove_pkg "$pkg"; done
     rm -f /usr/bin/daed-next /usr/local/bin/daed-next /etc/init.d/daed-next /etc/init.d/daestudio /etc/systemd/system/daed-next.service /usr/libexec/rpcd/luci.daestudio
+    rm -rf /www/luci-static/resources/daestudio
     for bindir in /usr/bin /usr/local/bin; do
         rm -f "$bindir/daed-next.daestudio-previous" "$bindir/daed-next.logfix-previous"
     done

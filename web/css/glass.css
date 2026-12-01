@@ -1,0 +1,352 @@
+/* ============================================================================
+ * DaeStudio Apple Liquid Glass Theme (iOS 26 / macOS Tahoe Inspired)
+ * Multi-layer refractive translucency, specular rim lighting & pill ergonomics
+ * ============================================================================ */
+
+.daestudio-root[data-glass="on"] {
+  --glass: linear-gradient(145deg, rgba(255, 255, 255, 0.56) 0%, rgba(255, 255, 255, 0.34) 55%, rgba(244, 249, 255, 0.44) 100%);
+  --glass-header: linear-gradient(180deg, rgba(255, 255, 255, 0.62) 0%, rgba(255, 255, 255, 0.42) 100%);
+  --glass-sidebar: linear-gradient(180deg, rgba(255, 255, 255, 0.54) 0%, rgba(245, 249, 255, 0.36) 100%);
+  --card-glass: linear-gradient(155deg, rgba(255, 255, 255, 0.62) 0%, rgba(255, 255, 255, 0.38) 100%);
+  --modal-glass: linear-gradient(155deg, rgba(255, 255, 255, 0.86) 0%, rgba(248, 251, 255, 0.72) 100%);
+  --input-glass: rgba(255, 255, 255, 0.56);
+  --input-glass-focus: rgba(255, 255, 255, 0.84);
+  --track-glass: rgba(15, 23, 42, 0.06);
+  --row-hover: rgba(255, 255, 255, 0.46);
+  --row-divider: rgba(15, 23, 42, 0.065);
+  --edge: rgba(255, 255, 255, 0.72);
+  --edge-soft: rgba(255, 255, 255, 0.48);
+  --shine: rgba(255, 255, 255, 0.94);
+  --shine-bottom: rgba(147, 197, 253, 0.22);
+  --shadow: 0 18px 44px -14px rgba(15, 23, 42, 0.14), 0 4px 14px -2px rgba(15, 23, 42, 0.06);
+  --shadow-sm: 0 6px 18px -6px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.05);
+  --solid: rgba(255, 255, 255, 0.94);
+
+  /* Atmospheric macOS-inspired soft optical mesh backdrop */
+  background-color: #dce6f5;
+  background-image:
+    radial-gradient(ellipse 68% 54% at 8% 6%, rgba(96, 165, 250, 0.42), transparent 62%),
+    radial-gradient(ellipse 60% 52% at 92% 16%, rgba(45, 212, 191, 0.34), transparent 58%),
+    radial-gradient(ellipse 56% 52% at 78% 88%, rgba(167, 139, 250, 0.34), transparent 60%),
+    radial-gradient(ellipse 52% 48% at 18% 86%, rgba(244, 114, 182, 0.18), transparent 58%),
+    linear-gradient(160deg, #e7effc 0%, #dde8f6 52%, #e6e4f6 100%);
+  background-attachment: fixed;
+}
+
+.daestudio-root[data-glass="on"][data-theme="dark"] {
+  --glass: linear-gradient(145deg, rgba(36, 44, 62, 0.56) 0%, rgba(18, 23, 35, 0.44) 58%, rgba(24, 30, 46, 0.52) 100%);
+  --glass-header: linear-gradient(180deg, rgba(26, 32, 46, 0.66) 0%, rgba(18, 23, 35, 0.48) 100%);
+  --glass-sidebar: linear-gradient(180deg, rgba(24, 30, 44, 0.58) 0%, rgba(15, 20, 32, 0.44) 100%);
+  --card-glass: linear-gradient(155deg, rgba(255, 255, 255, 0.095) 0%, rgba(255, 255, 255, 0.04) 100%);
+  --modal-glass: linear-gradient(155deg, rgba(30, 36, 52, 0.86) 0%, rgba(18, 22, 34, 0.78) 100%);
+  --input-glass: rgba(10, 14, 24, 0.44);
+  --input-glass-focus: rgba(15, 21, 35, 0.68);
+  --track-glass: rgba(0, 0, 0, 0.28);
+  --row-hover: rgba(255, 255, 255, 0.055);
+  --row-divider: rgba(255, 255, 255, 0.075);
+  --edge: rgba(255, 255, 255, 0.18);
+  --edge-soft: rgba(255, 255, 255, 0.11);
+  --shine: rgba(255, 255, 255, 0.30);
+  --shine-bottom: rgba(96, 165, 250, 0.14);
+  --shadow: 0 22px 54px -12px rgba(0, 0, 0, 0.52), 0 6px 18px -4px rgba(0, 0, 0, 0.34);
+  --shadow-sm: 0 8px 22px -6px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.24);
+  --solid: rgba(24, 29, 41, 0.95);
+
+  /* Obsidian Aurora dark mesh backdrop */
+  background-color: #090e1a;
+  background-image:
+    radial-gradient(ellipse 65% 50% at 10% 8%, rgba(56, 114, 224, 0.32), transparent 60%),
+    radial-gradient(ellipse 58% 48% at 90% 22%, rgba(20, 148, 160, 0.26), transparent 56%),
+    radial-gradient(ellipse 55% 50% at 72% 92%, rgba(118, 82, 206, 0.26), transparent 58%),
+    radial-gradient(ellipse 45% 42% at 16% 85%, rgba(190, 75, 140, 0.14), transparent 55%),
+    linear-gradient(160deg, #0b1120 0%, #090e1a 52%, #0e1021 100%);
+  background-attachment: fixed;
+}
+
+/* Primary Glass Surfaces */
+.daestudio-root[data-glass="on"] .header {
+  background: var(--glass-header);
+  -webkit-backdrop-filter: blur(28px) saturate(210%) brightness(1.04);
+  backdrop-filter: blur(28px) saturate(210%) brightness(1.04);
+  border-bottom: 1px solid var(--edge);
+  box-shadow:
+    inset 0 1px 0 var(--shine),
+    inset 0 -1px 1px var(--shine-bottom),
+    0 8px 28px -8px rgba(15, 23, 42, 0.08);
+}
+
+.daestudio-root[data-glass="on"] .sidebar {
+  background: var(--glass-sidebar);
+  -webkit-backdrop-filter: blur(28px) saturate(210%) brightness(1.03);
+  backdrop-filter: blur(28px) saturate(210%) brightness(1.03);
+  border-right: 1px solid var(--edge);
+  box-shadow: inset -1px 0 0 var(--edge-soft);
+}
+
+.daestudio-root[data-glass="on"] :is(.panel, .modal-panel) {
+  background: var(--glass);
+  -webkit-backdrop-filter: blur(28px) saturate(215%) brightness(1.04);
+  backdrop-filter: blur(28px) saturate(215%) brightness(1.04);
+  border: 1px solid var(--edge);
+  border-radius: 22px;
+  box-shadow:
+    inset 0 1.5px 1px var(--shine),
+    inset 0 0 0 1px var(--edge-soft),
+    inset 0 -1.5px 2px var(--shine-bottom),
+    var(--shadow);
+}
+
+.daestudio-root[data-glass="on"] .modal-panel {
+  background: var(--modal-glass);
+  -webkit-backdrop-filter: blur(36px) saturate(220%) brightness(1.05);
+  backdrop-filter: blur(36px) saturate(220%) brightness(1.05);
+  border-radius: 24px;
+}
+
+.daestudio-root[data-glass="on"] .panel-head,
+.daestudio-root[data-glass="on"] .panel-foot {
+  background: transparent;
+  border-color: var(--row-divider);
+}
+
+/* Tables inside Liquid Glass Panels */
+.daestudio-root[data-glass="on"] .data-table th {
+  background: rgba(255, 255, 255, 0.16);
+  border-bottom: 1px solid var(--row-divider);
+  font-weight: 600;
+}
+
+.daestudio-root[data-glass="on"][data-theme="dark"] .data-table th {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.daestudio-root[data-glass="on"] .data-table td {
+  border-bottom: 1px solid var(--row-divider);
+}
+
+.daestudio-root[data-glass="on"] .data-table tbody tr {
+  transition: background 0.16s ease;
+}
+
+.daestudio-root[data-glass="on"] .data-table tbody tr:hover {
+  background: var(--row-hover);
+}
+
+/* Sidebar Navigation Pills */
+.daestudio-root[data-glass="on"] .nav-btn {
+  border-radius: 14px;
+  border: 1px solid transparent;
+  transition: background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease, transform 0.2s cubic-bezier(.22, 1, .36, 1);
+}
+
+.daestudio-root[data-glass="on"] .nav-btn:hover:not(.active) {
+  background: var(--row-hover);
+  border-color: var(--edge-soft);
+}
+
+.daestudio-root[data-glass="on"] .nav-btn.active {
+  background: var(--card-glass);
+  border-color: var(--edge);
+  box-shadow:
+    inset 0 1.5px 1px var(--shine),
+    inset 0 -1px 1px var(--shine-bottom),
+    var(--shadow-sm);
+}
+
+/* Segmented Controls — Apple Liquid Capsule */
+.daestudio-root[data-glass="on"] .seg-tabs {
+  background: var(--track-glass);
+  border: 1px solid var(--edge-soft);
+  border-radius: 999px;
+  padding: 3px;
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.07);
+}
+
+.daestudio-root[data-glass="on"] .seg-tab {
+  border-radius: 999px;
+  padding: 5px 14px;
+  transition: background 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.daestudio-root[data-glass="on"] .seg-tab.active {
+  background: var(--card-glass);
+  border: 1px solid var(--edge);
+  box-shadow:
+    inset 0 1px 1px var(--shine),
+    0 3px 10px -2px rgba(15, 23, 42, 0.14);
+}
+
+/* Floating Status Banner (e.g. 配置已应用) */
+.daestudio-root[data-glass="on"] #apply-status,
+.daestudio-root[data-glass="on"] .info-banner {
+  border-radius: 16px;
+  border: 1px solid var(--edge);
+  -webkit-backdrop-filter: blur(22px) saturate(190%);
+  backdrop-filter: blur(22px) saturate(190%);
+  box-shadow:
+    inset 0 1px 1px var(--shine),
+    var(--shadow-sm);
+}
+
+/* Node Cards & Selectors (zero backdrop-filter for 60fps scroll on 100+ nodes) */
+.daestudio-root[data-glass="on"] :is(.nd-card, .selector-item, .conn-item, .geo-file-card, .kpi-card) {
+  border-radius: 16px;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, background 0.2s ease, transform 0.22s cubic-bezier(.22, 1, .36, 1);
+}
+
+.daestudio-root[data-glass="on"] :is(.nd-card, .selector-item:not(.selected), .conn-item, .geo-file-card, .kpi-card) {
+  background: var(--card-glass);
+  border: 1px solid var(--edge);
+  box-shadow:
+    inset 0 1px 1px var(--shine),
+    inset 0 -1px 1px var(--shine-bottom),
+    0 4px 14px -4px rgba(15, 23, 42, 0.08);
+}
+
+.daestudio-root[data-glass="on"] :is(.nd-card, .selector-item):hover {
+  border-color: var(--shine);
+  box-shadow:
+    inset 0 1.5px 1px var(--shine),
+    0 8px 22px -6px rgba(37, 99, 235, 0.16),
+    0 0 0 1px rgba(59, 130, 246, 0.18);
+}
+
+/* Glass Inputs & Selects */
+.daestudio-root[data-glass="on"] :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea) {
+  background: var(--input-glass);
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.04), inset 0 -1px 0 var(--edge-soft);
+  transition: background 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.daestudio-root[data-glass="on"] :is(input:not([type="checkbox"]):not([type="radio"]), select, textarea):focus {
+  background: var(--input-glass-focus);
+  border-color: rgba(59, 130, 246, 0.65);
+  box-shadow:
+    0 0 0 3.5px rgba(59, 130, 246, 0.18),
+    inset 0 1px 1px var(--shine);
+}
+
+/* Liquid Pill Buttons */
+.daestudio-root[data-glass="on"] .btn {
+  border-radius: 999px;
+  transition: transform 0.22s cubic-bezier(.22, 1, .36, 1), background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.daestudio-root[data-glass="on"] .btn:not(.btn-primary):not(.btn-danger):not(.btn-danger-text) {
+  background: var(--card-glass);
+  color: var(--text);
+  border: 1px solid var(--edge);
+  box-shadow:
+    inset 0 1.5px 1px var(--shine),
+    inset 0 -1px 1px var(--shine-bottom),
+    0 3px 10px -3px rgba(15, 23, 42, 0.10);
+}
+
+.daestudio-root[data-glass="on"] .btn:not(.btn-primary):not(.btn-danger):not(.btn-danger-text):hover:not(:disabled) {
+  border-color: var(--shine);
+  box-shadow:
+    inset 0 1.5px 1px var(--shine),
+    0 6px 16px -4px rgba(15, 23, 42, 0.16);
+}
+
+.daestudio-root[data-glass="on"] .btn-primary {
+  background: linear-gradient(180deg, #4f8ef7 0%, #2563eb 100%);
+  border: 1px solid rgba(255, 255, 255, 0.32);
+  color: #ffffff;
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.48),
+    inset 0 -1px 1px rgba(30, 64, 175, 0.35),
+    0 8px 22px -6px rgba(37, 99, 235, 0.52);
+}
+
+.daestudio-root[data-glass="on"] .btn-primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #5e9aff 0%, #1d4ed8 100%);
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.58),
+    0 10px 26px -6px rgba(37, 99, 235, 0.62);
+}
+
+.daestudio-root[data-glass="on"] #btn-save-apply:not(.is-dirty) {
+  background: var(--card-glass);
+  color: var(--text);
+  border: 1px solid var(--edge);
+  box-shadow:
+    inset 0 1.5px 1px var(--shine),
+    0 3px 10px -3px rgba(15, 23, 42, 0.10);
+}
+
+.daestudio-root[data-glass="on"] #btn-glass[aria-pressed="true"] {
+  background: linear-gradient(155deg, rgba(59, 130, 246, 0.22) 0%, rgba(56, 189, 248, 0.14) 100%);
+  border-color: rgba(59, 130, 246, 0.55);
+  color: var(--primary);
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.65),
+    0 4px 14px -4px rgba(59, 130, 246, 0.32);
+}
+
+.daestudio-root[data-glass="on"] #btn-save-apply.is-dirty {
+  background: linear-gradient(180deg, rgba(239, 68, 68, 0.94) 0%, rgba(220, 38, 38, 0.94) 100%);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.34);
+  box-shadow:
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.42),
+    0 8px 22px -5px rgba(220, 38, 38, 0.48);
+}
+
+.daestudio-root[data-glass="on"] #btn-save-apply.is-dirty:hover:not(:disabled) {
+  background: linear-gradient(180deg, rgba(220, 38, 38, 0.96) 0%, rgba(185, 28, 28, 0.98) 100%);
+}
+
+/* Apple-style Glossy Toggle */
+.daestudio-root[data-glass="on"] .toggle-slider {
+  background: var(--track-glass);
+  border-color: var(--edge-soft);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.12);
+}
+
+.daestudio-root[data-glass="on"] .toggle input:checked + .toggle-slider {
+  background: linear-gradient(180deg, #4f8ef7 0%, #2563eb 100%);
+  border-color: rgba(255, 255, 255, 0.32);
+  box-shadow:
+    inset 0 1px 1px rgba(255, 255, 255, 0.38),
+    0 3px 10px -2px rgba(37, 99, 235, 0.42);
+}
+
+.daestudio-root[data-glass="on"] .toggle-slider::after {
+  box-shadow: 0 2px 5px rgba(15, 23, 42, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+/* Tags & Header Pills */
+.daestudio-root[data-glass="on"] .header-rates,
+.daestudio-root[data-glass="on"] .state-badge {
+  border: 1px solid var(--edge);
+  box-shadow: inset 0 1px 1px var(--shine), 0 2px 8px -2px rgba(15, 23, 42, 0.08);
+}
+
+.daestudio-root[data-glass="on"] .tag {
+  border-radius: 999px;
+  border-color: var(--edge-soft);
+}
+
+@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+  .daestudio-root[data-glass="on"] .btn:hover:not(:disabled) { transform: translateY(-1px); }
+  .daestudio-root[data-glass="on"] .btn:active:not(:disabled) { transform: translateY(0) scale(0.98); }
+}
+
+@media (max-width: 600px) {
+  .daestudio-root #btn-glass span { display: none; }
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .daestudio-root[data-glass="on"],
+  .daestudio-root[data-glass="on"][data-theme="dark"] {
+    --glass: var(--solid);
+    --glass-header: var(--solid);
+    --glass-sidebar: var(--solid);
+    --modal-glass: var(--solid);
+  }
+}

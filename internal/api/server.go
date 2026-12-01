@@ -7,24 +7,28 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
+	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"daed-next/internal/compiler"
 	"daed-next/internal/daemon"
 	"daed-next/internal/model"
 	"daed-next/internal/prober"
+	"daed-next/internal/subfetch"
 	"daed-next/internal/subparser"
 )
 
@@ -51,6 +55,8 @@ type loginBucket struct {
 }
 
 type Server struct {
+	probeMu             sync.Mutex
+	uciPolicy           atomic.Pointer[compiler.UCIPolicy]
 	initErr             error
 	loginWindow         time.Time
 	loginByIP           map[string]*loginBucket
@@ -77,7 +83,21 @@ func NewServer(statePath, daeBin string, mockMode bool, mgr *daemon.Manager, web
 		sessions:  map[string]time.Time{},
 		webFS:     webFS,
 	}
+	if !mockMode {
+		p, err := readPolicy()
+		if err != nil {
+			s.initErr = err
+			return s
+		}
+		s.uciPolicy.Store(p)
+	}
 	s.initErr = s.loadOrInitState()
+	if p := s.uciPolicy.Load(); p != nil && s.initErr == nil {
+		s.state.IPv6Mode, s.state.IPv6Proxy = p.Mode, p.Proxy
+		if p.LogLevel != "" {
+			s.state.Global.LogLevel = p.LogLevel
+		}
+	}
 	if s.initErr == nil {
 		if !s.mockMode {
 			s.restorePanelSession()
@@ -188,6 +208,15 @@ func (s *Server) loadOrInitState() error {
 			if s.state.Revision == "" {
 				s.state.Revision = randomToken()
 			}
+			if policy := s.uciPolicy.Load(); policy != nil && !policy.Proxy && s.mgr.IsCoreInstalled() {
+				if installed, err := os.ReadFile(s.mgr.ConfigPath()); err == nil {
+					if corrected, match := policy.IPv6Upgrade(s.state, string(installed)); match {
+						if err := s.mgr.ApplyConfig(corrected, s.mgr.Stats().Running, false); err != nil {
+							log.Printf("IPv6 直连规则迁移失败，请在面板保存并应用：%v", err)
+						}
+					}
+				}
+			}
 			if upgraded {
 				return s.persistStateUnlocked()
 			}
@@ -232,8 +261,8 @@ func (s *Server) loadOrInitState() error {
 					},
 				}
 				s.state = fresh
-				cfg := compiler.RenderConfig(s.state)
-				if err := s.mgr.WriteConfigFile(cfg); err != nil {
+				cfg := s.renderConfig(s.state)
+				if err := s.writeInitialConfig(cfg); err != nil {
 					return err
 				}
 				return s.persistStateUnlocked()
@@ -284,21 +313,31 @@ func (s *Server) loadOrInitState() error {
 	}
 
 	s.state = s.initialState()
-	cfg := compiler.RenderConfig(s.state)
-	if err := s.mgr.WriteConfigFile(cfg); err != nil {
+	cfg := s.renderConfig(s.state)
+	if err := s.writeInitialConfig(cfg); err != nil {
 		return err
 	}
 	return s.persistStateUnlocked()
 }
 
 func (s *Server) persistStateUnlocked() (resultErr error) {
+	return s.persistStateModeUnlocked(true)
+}
+
+func (s *Server) persistStatePreserveRevisionUnlocked() (resultErr error) {
+	return s.persistStateModeUnlocked(false)
+}
+
+func (s *Server) persistStateModeUnlocked(bumpRevision bool) (resultErr error) {
 	oldRevision, oldUpdated := s.state.Revision, s.state.UpdatedAt
 	defer func() {
 		if resultErr != nil {
 			s.state.Revision, s.state.UpdatedAt = oldRevision, oldUpdated
 		}
 	}()
-	s.state.Revision = randomToken()
+	if bumpRevision || s.state.Revision == "" {
+		s.state.Revision = randomToken()
+	}
 	s.state.UpdatedAt = time.Now().Format(time.RFC3339Nano)
 	if err := os.MkdirAll(filepath.Dir(s.statePath), 0o755); err != nil {
 		return err
@@ -327,6 +366,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/bootstrap", s.withAuth(s.handleBootstrap))
 	mux.HandleFunc("GET /api/v1/stats", s.withAuth(s.handleStats))
 	mux.HandleFunc("GET /api/v1/doctor", s.withAuth(s.handleDoctor))
+	mux.HandleFunc("POST /api/v1/core/admin", s.withAuth(s.withChange(s.handleCoreAdmin)))
 	mux.HandleFunc("GET /api/v1/core/update", s.withAuth(s.handleCoreCheck))
 	mux.HandleFunc("POST /api/v1/core/update", s.withAuth(s.withChange(s.handleCoreInstall)))
 	mux.HandleFunc("GET /api/v1/panel/version", func(w http.ResponseWriter, r *http.Request) {
@@ -343,10 +383,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/state", s.withAuth(s.withChange(s.handleSaveState)))
 	mux.HandleFunc("POST /api/v1/config/render", s.withAuth(s.handleConfigRender))
 	mux.HandleFunc("POST /api/v1/service/action", s.withAuth(s.withChange(s.handleServiceAction)))
-	mux.HandleFunc("POST /api/v1/subscriptions/parse", s.withAuth(s.withChange(s.handleSubParse)))
+	mux.HandleFunc("POST /api/v1/subscriptions/parse", s.withAuth(s.handleSubParse))
 	mux.HandleFunc("POST /api/v1/nodes/import", s.withAuth(s.withChange(s.handleNodesImport)))
 	mux.HandleFunc("POST /api/v1/nodes/save", s.withAuth(s.withChange(s.handleNodeSave)))
-	mux.HandleFunc("POST /api/v1/nodes/probe", s.withAuth(s.withChange(s.handleNodesProbe)))
+	mux.HandleFunc("POST /api/v1/nodes/probe", s.withAuth(s.handleNodesProbe))
 	mux.HandleFunc("POST /api/v1/config/import", s.withAuth(s.withChange(s.handleConfigImport)))
 	mux.HandleFunc("POST /api/v1/routing/parse-dsl", s.withAuth(s.handleParseRoutingDSL))
 	mux.HandleFunc("POST /api/v1/dns/parse-dsl", s.withAuth(s.handleParseDNSDSL))
@@ -355,6 +395,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/snapshots/restore", s.withAuth(s.withChange(s.handleRestoreSnapshot)))
 	mux.HandleFunc("POST /api/v1/logs/clear", s.withAuth(s.handleClearLogs))
 
+	if static, err := fs.Sub(s.webFS, "htdocs/luci-static/resources/daestudio"); err == nil {
+		mux.Handle("/daestudio-assets/", http.StripPrefix("/daestudio-assets/", http.FileServer(http.FS(static))))
+	}
+	mux.HandleFunc("POST /api/v1/openclash/{method}", s.withAuth(s.openClashRPC))
 	// Static SPA handler
 	subWeb, err := fs.Sub(s.webFS, "web")
 	if err == nil {
@@ -540,7 +584,7 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 				host = h
 			}
 			host = strings.Trim(host, "[]")
-			if host != "localhost" && !isAllowedUnauthenticatedRemote(host) {
+			if !strings.EqualFold(host, "localhost") && !isAllowedUnauthenticatedRemote(host) {
 				writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "未设置密码时请通过路由器 IP 访问面板"})
 				return
 			}
@@ -585,6 +629,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	if !s.state.Auth.Enabled {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		host = strings.Trim(host, "[]")
+		if !strings.EqualFold(host, "localhost") && !isAllowedUnauthenticatedRemote(host) {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "未设置密码时请通过路由器 IP 访问面板"})
+			return
+		}
 		if !isAllowedUnauthenticatedRemote(r.RemoteAddr) {
 			s.mu.Unlock()
 			writeJSON(w, http.StatusForbidden, map[string]any{
@@ -609,10 +663,17 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		clear(s.loginByIP)
 	}
 	if _, exists := s.loginByIP[ipKey]; !exists && len(s.loginByIP) >= 1024 {
-		s.mu.Unlock()
-		w.Header().Set("Retry-After", "60")
-		writeJSON(w, 429, map[string]any{"ok": false, "error": "登录尝试过于频繁"})
-		return
+		var oldestKey string
+		var oldestWin time.Time
+		for k, b := range s.loginByIP {
+			if oldestKey == "" || b.window.Before(oldestWin) {
+				oldestKey = k
+				oldestWin = b.window
+			}
+		}
+		if oldestKey != "" {
+			delete(s.loginByIP, oldestKey)
+		}
 	}
 	bucket := s.loginByIP[ipKey]
 	if bucket == nil || now.Sub(bucket.window) >= time.Minute {
@@ -724,7 +785,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	st := s.state.Clone()
 	s.mu.RUnlock()
 
-	cfg := compiler.RenderConfig(st)
+	cfg := s.renderConfig(st)
 	pendingApply := false
 	if !s.mockMode {
 		if diskCfg, err := os.ReadFile(s.mgr.ConfigPath()); err == nil {
@@ -788,6 +849,8 @@ func (s *Server) handleCoreInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Version string `json:"version"`
+		Mirror  string `json:"mirror"`
+		Proxy   string `json:"proxy"`
 	}
 	if err := decodeJSONBody(w, r, 1024, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式无效"})
@@ -797,7 +860,16 @@ func (s *Server) handleCoreInstall(w http.ResponseWriter, r *http.Request) {
 	if version == "latest" {
 		version = ""
 	}
-	if err := s.mgr.InstallCore(r.Context(), version); err != nil {
+	if (req.Mirror != "" || req.Proxy != "") && !authEnabled {
+		writeJSON(w, 403, map[string]string{"error": "使用自定义线路前请开启面板登录"})
+		return
+	}
+	ctx, err := daemon.CoreDownloadContext(r.Context(), req.Mirror, req.Proxy)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.mgr.InstallCore(ctx, version); err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
 		return
 	}
@@ -811,6 +883,42 @@ func (s *Server) handleCoreInstall(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleCoreAdmin(w http.ResponseWriter, r *http.Request) {
+	s.mu.RLock()
+	protected := s.state.Auth.Enabled
+	s.mu.RUnlock()
+	if !protected {
+		writeJSON(w, 403, map[string]string{"error": "请先启用面板登录鉴权"})
+		return
+	}
+	var req struct {
+		Action string
+		Digest string
+	}
+	if err := decodeJSONBody(w, r, 1024, &req); err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	var err error
+	switch req.Action {
+	case "upload":
+		err = s.mgr.InstallUploadedCore(r.Context(), req.Digest)
+		if err == nil {
+			if e := os.Remove("/etc/dae/.skip-core-bootstrap"); e != nil && !os.IsNotExist(e) {
+				err = e
+			}
+		}
+	case "uninstall":
+		err = s.mgr.UninstallCore()
+	default:
+		err = fmt.Errorf("未知操作")
+	}
+	if err != nil {
+		writeJSON(w, 422, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]bool{"ok": true})
+}
 func (s *Server) handlePanelCheck(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	savedRepo := s.state.UpdateRepo
@@ -905,19 +1013,18 @@ func (s *Server) handlePanelInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	version := strings.TrimSpace(req.Version)
+	restartFn, err := s.mgr.StagePanelUpdate(r.Context(), repo, version)
+	if err != nil {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
+		return
+	}
 	if err := s.savePanelSession(token, version); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "无法保存升级会话"})
 		return
 	}
-	restartFn, err := s.mgr.StagePanelUpdate(r.Context(), repo, version)
-	if err != nil {
-		_ = os.Remove(s.panelSessionPath())
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]string{"error": err.Error()})
-		return
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
-		"version":    strings.TrimSpace(req.Version),
+		"version":    version,
 		"restarting": true,
 	})
 	if flusher, ok := w.(http.Flusher); ok {
@@ -925,6 +1032,7 @@ func (s *Server) handlePanelInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	s.panelRestartPending = true
 	go func() {
+		time.Sleep(200 * time.Millisecond)
 		if err := restartFn(); err != nil {
 			s.changeMu.Lock()
 			s.panelRestartPending = false
@@ -962,9 +1070,9 @@ func (s *Server) handleConfigRender(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "请求格式无效: " + err.Error()})
 		return
 	}
-	cfg := compiler.RenderConfig(req.State)
+	cfg := s.renderConfig(req.State)
 	var outboundErr string
-	if err := compiler.ValidateOutbounds(req.State); err != nil {
+	if err := s.validateOutbounds(req.State); err != nil {
 		outboundErr = err.Error()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -973,6 +1081,8 @@ func (s *Server) handleConfigRender(w http.ResponseWriter, r *http.Request) {
 		"outboundErr": outboundErr,
 	})
 }
+
+var validSubTag = regexp.MustCompile(`^[A-Za-z0-9_]+$`)
 
 func (s *Server) handleSaveState(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -995,40 +1105,96 @@ func (s *Server) handleSaveState(w http.ResponseWriter, r *http.Request) {
 	s.saveCandidate(w, req.State, req.Apply, req.SwitchOutbound)
 }
 
-func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, apply, switchOutbound bool) {
+func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, apply, switchOutbound bool) bool {
 	s.mu.RLock()
 	previous := s.state.Clone()
 	s.mu.RUnlock()
 	candidate := state.Clone()
+	if strings.TrimSpace(candidate.Version) == "" {
+		candidate.Version = defaultString(previous.Version, "2.0.0")
+	}
+	if candidate.IPv6Mode == "" {
+		candidate.IPv6Mode, candidate.IPv6Proxy = previous.IPv6Mode, previous.IPv6Proxy
+	}
+	switch candidate.IPv6Mode {
+	case "", "ipv4_only", "direct_all", "cn_direct_block_foreign_aaaa":
+	default:
+		writeJSON(w, 422, map[string]string{"error": "IPv6 策略无效"})
+		return false
+	}
+	legacyTags := map[string]map[string]bool{}
+	for _, sub := range previous.Subscriptions {
+		if legacyTags[sub.Tag] == nil {
+			legacyTags[sub.Tag] = map[string]bool{}
+		}
+		legacyTags[sub.Tag][sub.ID] = true
+	}
+	seenTags := map[string]string{}
+	for _, sub := range candidate.Subscriptions {
+		if !validSubTag.MatchString(sub.Tag) && !legacyTags[sub.Tag][sub.ID] {
+			writeJSON(w, 422, map[string]string{"error": "订阅标识无效"})
+			return false
+		}
+		if other, ok := seenTags[sub.Tag]; ok && other != sub.ID && !(legacyTags[sub.Tag][other] && legacyTags[sub.Tag][sub.ID]) {
+			writeJSON(w, 422, map[string]string{"error": "重复订阅标识：" + sub.Tag})
+			return false
+		}
+		seenTags[sub.Tag] = sub.ID
+	}
 	candidate.Auth = previous.Auth
 	candidate.UpdateRepo = previous.UpdateRepo
 	candidate.GeoData = previous.GeoData
 	candidate.Snapshots = mergeSnapshotPayloads(candidate.Snapshots, previous.Snapshots)
-	if err := compiler.ValidateOutbounds(candidate); err != nil {
+	if len(candidate.Snapshots) > 20 {
+		candidate.Snapshots = candidate.Snapshots[:20]
+	}
+	if err := s.validateOutbounds(candidate); err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"ok": false, "error": err.Error()})
-		return
+		return false
 	}
 
-	cfg := compiler.RenderConfig(candidate)
+	cfg := s.renderConfig(candidate)
 	oldConfig, err := os.ReadFile(s.mgr.ConfigPath())
 	if err != nil && !os.IsNotExist(err) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "无法备份当前配置: " + err.Error()})
-		return
+		return false
+	}
+	var undoUCI func() error
+	if s.uciPolicy.Load() != nil && (candidate.IPv6Mode != previous.IPv6Mode || candidate.IPv6Proxy != previous.IPv6Proxy || candidate.Global.LogLevel != previous.Global.LogLevel) {
+		if ok, msg := s.mgr.Validate(cfg); !ok {
+			writeJSON(w, 422, map[string]string{"error": msg})
+			return false
+		}
+		undoUCI, err = writePanelUCI(candidate)
+		if err != nil {
+			writeJSON(w, 500, map[string]string{"error": err.Error()})
+			return false
+		}
 	}
 	if err := s.mgr.ApplyConfig(cfg, apply, switchOutbound); err != nil {
+		if undoUCI != nil {
+			err = errors.Join(err, undoUCI())
+		}
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"ok": false, "error": err.Error()})
-		return
+		return false
 	}
 
 	s.mu.Lock()
+	livePrev := s.state.Clone()
+	candidate.Auth = livePrev.Auth
+	candidate.UpdateRepo = livePrev.UpdateRepo
+	candidate.GeoData = livePrev.GeoData
 	s.state = candidate
 	err = s.persistStateUnlocked()
 	if err != nil {
-		s.state = previous
+		s.state = livePrev
 	}
 	committed := clientState(s.state)
 	s.mu.Unlock()
 	if err != nil {
+		if undoUCI != nil {
+			err = errors.Join(err, undoUCI())
+		}
 		message := "保存面板状态失败: " + err.Error()
 		if len(oldConfig) > 0 {
 			if restoreErr := s.mgr.ApplyConfig(string(oldConfig), apply, false); restoreErr != nil {
@@ -1036,13 +1202,14 @@ func (s *Server) saveCandidate(w http.ResponseWriter, state model.AppState, appl
 			}
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": message})
-		return
+		return false
 	}
 
 	s.syncTrackedEndpoints()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "state": committed, "revision": committed.Revision, "configDae": cfg, "valid": true, "stats": s.mgr.Stats(),
 	})
+	return true
 }
 
 func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
@@ -1057,13 +1224,13 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	st := s.state.Clone()
 	s.mu.RUnlock()
-	cfg := compiler.RenderConfig(st)
+	cfg := s.renderConfig(st)
 
 	var err error
 	msg := ""
 	switch req.Action {
 	case "start":
-		if err = compiler.ValidateOutbounds(st); err == nil {
+		if err = s.validateOutbounds(st); err == nil {
 			err = s.mgr.Start(cfg)
 		}
 		msg = "dae 核心已启动"
@@ -1071,7 +1238,7 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 		err = s.mgr.Stop()
 		msg = "dae 核心已停止"
 	case "reload":
-		if err = compiler.ValidateOutbounds(st); err == nil {
+		if err = s.validateOutbounds(st); err == nil {
 			err = s.mgr.Reload(cfg)
 		}
 		msg = "dae 已确认重载完成"
@@ -1132,12 +1299,30 @@ func (s *Server) handleSubParse(w http.ResponseWriter, r *http.Request) {
 	if tag == "" {
 		tag = fmt.Sprintf("sub_%d", time.Now().Unix()%10000)
 	}
+	if !validSubTag.MatchString(tag) {
+		writeJSON(w, 422, map[string]string{"error": "订阅标识无效"})
+		return
+	}
+	s.mu.RLock()
+	for _, old := range s.state.Subscriptions {
+		if old.ID != req.ID && old.Tag == tag {
+			s.mu.RUnlock()
+			writeJSON(w, 409, map[string]string{"error": "订阅标识已存在"})
+			return
+		}
+	}
+	s.mu.RUnlock()
 	ua := req.UserAgent
 	if ua == "" {
 		ua = "clash.meta/1.18"
 	}
 
 	rawBody := strings.TrimSpace(req.RawContent)
+	remote := rawBody == "" && strings.TrimSpace(req.URL) != ""
+	if subparser.WebLink(rawBody) && !strings.ContainsAny(rawBody, "\r\n") {
+		writeJSON(w, 422, map[string]string{"error": "请填入上方的远程订阅链接 URL 框"})
+		return
+	}
 	var meta subparser.SubMeta
 	if rawBody == "" && strings.TrimSpace(req.URL) != "" {
 		var err error
@@ -1148,7 +1333,7 @@ func (s *Server) handleSubParse(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	nodes, detectedFormat, err := subparser.ParseSubscriptionContent(rawBody, subID, tag, req.ExcludeKeywords)
+	nodes, detectedFormat, err := parseFetchedBody(rawBody, subID, tag, req.ExcludeKeywords, remote)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -1179,7 +1364,29 @@ func (s *Server) handleSubParse(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:         now,
 	}
 
+	if !s.changeMu.TryLock() {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "另一项配置操作正在执行，请等待完成"})
+		return
+	}
+	defer s.changeMu.Unlock()
+	if s.panelRestartPending {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "面板正在重启，请稍后重试"})
+		return
+	}
+
 	s.mu.Lock()
+	if expected := r.Header.Get("If-Match"); expected != "" && expected != s.state.Revision {
+		s.mu.Unlock()
+		writeJSON(w, 409, map[string]any{"ok": false, "error": "配置已在其他页面或后台更新。当前编辑已保留，请备份编辑内容后刷新页面重新修改。"})
+		return
+	}
+	for _, old := range s.state.Subscriptions {
+		if old.ID != req.ID && old.Tag == tag {
+			s.mu.Unlock()
+			writeJSON(w, 409, map[string]string{"error": "订阅标识已存在"})
+			return
+		}
+	}
 	previous := s.state.Clone()
 	candidate := previous.Clone()
 	found := false
@@ -1209,8 +1416,8 @@ func (s *Server) handleSubParse(w http.ResponseWriter, r *http.Request) {
 	}
 	candidate.Nodes = append(keptNodes, preserveNodeIDs(candidate.Nodes, nodes, subID)...)
 	// A refresh can reorder nodes, but may not invalidate an active pin.
-	if found && compiler.ValidateOutbounds(previous) == nil {
-		if err := compiler.ValidateOutbounds(candidate); err != nil {
+	if found && s.validateOutbounds(previous) == nil {
+		if err := s.validateOutbounds(candidate); err != nil {
 			s.mu.Unlock()
 			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"ok": false, "error": "保留原有订阅，更新会使当前出口失效：" + err.Error()})
 			return
@@ -1224,7 +1431,7 @@ func (s *Server) handleSubParse(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := clientState(s.state)
-	cfg := compiler.RenderConfig(s.state)
+	cfg := s.renderConfig(s.state)
 	s.mu.Unlock()
 	s.syncTrackedEndpoints()
 
@@ -1267,7 +1474,7 @@ func (s *Server) handleNodesImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := clientState(s.state)
-	cfg := compiler.RenderConfig(s.state)
+	cfg := s.renderConfig(s.state)
 	s.mu.Unlock()
 	s.syncTrackedEndpoints()
 
@@ -1291,6 +1498,11 @@ func (s *Server) handleNodesProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !s.probeMu.TryLock() {
+		writeJSON(w, 409, map[string]string{"error": "已有测速任务正在运行"})
+		return
+	}
+	defer s.probeMu.Unlock()
 	idFilter := map[string]bool{}
 	for _, id := range req.NodeIDs {
 		idFilter[id] = true
@@ -1303,47 +1515,23 @@ func (s *Server) handleNodesProbe(w http.ResponseWriter, r *http.Request) {
 			targets = append(targets, n)
 		}
 	}
+	soMark := s.state.Global.SoMarkFromDae
 	s.mu.RUnlock()
 
-	timeout := 2500 * time.Millisecond
-	if req.TimeoutMs > 200 && req.TimeoutMs <= 10000 {
+	timeout := 4 * time.Second
+	if req.TimeoutMs >= 3000 && req.TimeoutMs <= 5000 {
 		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
 	}
-
-	results := prober.ProbeNodes(targets, timeout, 20)
-	resByID := map[string]prober.Result{}
-	for _, res := range results {
-		resByID[res.ID] = res
+	// Old or custom configurations must opt into the direct worker rule first.
+	active, readErr := os.ReadFile(s.mgr.ConfigPath())
+	if readErr != nil || !strings.Contains(string(active), "\nrouting {\n    "+compiler.ProbeDirectRule+"\n") {
+		soMark = -1
 	}
-
-	s.mu.Lock()
-	nextNodes := make([]model.Node, len(s.state.Nodes))
-	copy(nextNodes, s.state.Nodes)
-	for i, n := range nextNodes {
-		if res, ok := resByID[n.ID]; ok {
-			nextNodes[i].LatencyMs = res.LatencyMs
-			nextNodes[i].Alive = res.Alive
-			nextNodes[i].CheckedAt = res.CheckedAt
-		}
-	}
-	previousNodes := s.state.Nodes
-	s.state.Nodes = nextNodes
-	if err := s.persistStateUnlocked(); err != nil {
-		s.state.Nodes = previousNodes
-		s.mu.Unlock()
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存测速结果失败: " + err.Error()})
-		return
-	}
-	nodes := append([]model.Node(nil), s.state.Nodes...)
+	results := prober.ProbeNodes(r.Context(), targets, timeout, soMark)
+	s.mu.RLock()
 	revision := s.state.Revision
-	s.mu.Unlock()
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"results":  results,
-		"revision": revision,
-		"nodes":    nodes,
-	})
+	s.mu.RUnlock()
+	writeJSON(w, 200, map[string]any{"ok": true, "results": results, "revision": revision})
 }
 
 func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
@@ -1373,12 +1561,12 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	newState.UpdateRepo = previous.UpdateRepo
 	newState.GeoData = previous.GeoData
 	newState.Snapshots = previous.Snapshots
-	if err := compiler.ValidateOutbounds(newState); err != nil {
+	if err := s.validateOutbounds(newState); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 
-	rendered := compiler.RenderConfig(newState)
+	rendered := s.renderConfig(newState)
 	oldConfig, readErr := os.ReadFile(s.mgr.ConfigPath())
 	if readErr != nil && !os.IsNotExist(readErr) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "无法备份当前配置: " + readErr.Error()})
@@ -1390,10 +1578,18 @@ func (s *Server) handleConfigImport(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	livePrev := s.state.Clone()
+	newState.Auth = livePrev.Auth
+	newState.UpdateRepo = livePrev.UpdateRepo
+	newState.GeoData = livePrev.GeoData
+	newState.Snapshots = livePrev.Snapshots
+	if strings.TrimSpace(newState.Version) == "" {
+		newState.Version = defaultString(livePrev.Version, "2.0.0")
+	}
 	s.state = newState
 	persistErr := s.persistStateUnlocked()
 	if persistErr != nil {
-		s.state = previous
+		s.state = livePrev
 	}
 	st := clientState(s.state)
 	s.mu.Unlock()
@@ -1458,7 +1654,7 @@ func (s *Server) handleCreateSnapshot(w http.ResponseWriter, r *http.Request) {
 
 	s.mu.Lock()
 	previous := s.state.Clone()
-	cfg := compiler.RenderConfig(previous)
+	cfg := s.renderConfig(previous)
 	snapState := previous.Clone()
 	snapState.Auth = model.AuthConfig{}
 	snapState.Snapshots = nil
@@ -1535,11 +1731,11 @@ func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 		restored.Snapshots = previous.Snapshots
 	}
 
-	if err := compiler.ValidateOutbounds(restored); err != nil {
+	if err := s.validateOutbounds(restored); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	rendered := compiler.RenderConfig(restored)
+	rendered := s.renderConfig(restored)
 	oldConfig, readErr := os.ReadFile(s.mgr.ConfigPath())
 	if readErr != nil && !os.IsNotExist(readErr) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "无法备份当前配置: " + readErr.Error()})
@@ -1551,10 +1747,18 @@ func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.mu.Lock()
+	livePrev := s.state.Clone()
+	restored.Auth = livePrev.Auth
+	restored.UpdateRepo = livePrev.UpdateRepo
+	restored.GeoData = livePrev.GeoData
+	restored.Snapshots = livePrev.Snapshots
+	if strings.TrimSpace(restored.Version) == "" {
+		restored.Version = defaultString(livePrev.Version, "2.0.0")
+	}
 	s.state = restored
 	persistErr := s.persistStateUnlocked()
 	if persistErr != nil {
-		s.state = previous
+		s.state = livePrev
 	}
 	st := clientState(s.state)
 	s.mu.Unlock()
@@ -1579,7 +1783,10 @@ func (s *Server) handleRestoreSnapshot(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleClearLogs(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(io.Discard, http.MaxBytesReader(w, r.Body, smallBodyLimit))
-	s.mgr.ClearLogs()
+	if err := s.mgr.ClearLogs(); err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "logs": s.mgr.Logs()})
 }
 
@@ -1638,8 +1845,8 @@ func (s *Server) handleNodeSave(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "未找到要编辑的节点"})
 			return
 		}
-		if compiler.ValidateOutbounds(previous) == nil {
-			if err := compiler.ValidateOutbounds(candidate); err != nil {
+		if s.validateOutbounds(previous) == nil {
+			if err := s.validateOutbounds(candidate); err != nil {
 				s.mu.Unlock()
 				writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "修改会使当前固定出口失效：" + err.Error()})
 				return
@@ -1656,7 +1863,7 @@ func (s *Server) handleNodeSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := clientState(s.state)
-	cfg := compiler.RenderConfig(s.state)
+	cfg := s.renderConfig(s.state)
 	s.mu.Unlock()
 	s.syncTrackedEndpoints()
 
@@ -1668,113 +1875,20 @@ func (s *Server) handleNodeSave(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func isDisallowedSubscriptionAddr(addr netip.Addr) bool {
-	addr = addr.Unmap()
-	return !addr.IsValid() ||
-		addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified() ||
-		cgnatPrefix.Contains(addr)
+func fetchSubscription(rawURL, ua string) (string, subparser.SubMeta, error) {
+	body, meta, err := subfetch.Fetch(subfetch.Request{URL: rawURL, UA: defaultString(ua, "clash.meta/1.18")})
+	if err == nil && strings.TrimSpace(body) == rawURL {
+		err = fmt.Errorf("HTTP %d 返回了订阅地址本身，未返回节点正文", meta.Status)
+	}
+	return body, subparser.ParseUserInfoHeader(meta.UserInfo), err
 }
 
-func newSafeSubscriptionClient() *http.Client {
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	transport := &http.Transport{
-		Proxy:             nil, // Resolve and validate the actual destination, never delegate to an environment proxy.
-		ForceAttemptHTTP2: true,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, portStr, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			portNum, err := strconv.Atoi(portStr)
-			if err != nil || portNum <= 0 || portNum > 65535 {
-				return nil, fmt.Errorf("无效订阅端口")
-			}
-			cleanHost := host
-			if idx := strings.IndexByte(cleanHost, '%'); idx >= 0 {
-				cleanHost = cleanHost[:idx]
-			}
-			var addrs []netip.Addr
-			if literal, parseErr := netip.ParseAddr(cleanHost); parseErr == nil {
-				addrs = []netip.Addr{literal}
-			} else {
-				addrs, err = net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-				if err != nil || len(addrs) == 0 {
-					return nil, fmt.Errorf("无法解析订阅域名")
-				}
-			}
-			for _, ip := range addrs {
-				if isDisallowedSubscriptionAddr(ip) {
-					return nil, fmt.Errorf("禁止访问本机或内网私有地址 (SSRF 防护)")
-				}
-			}
-			var lastErr error
-			for _, ip := range addrs {
-				target := net.JoinHostPort(ip.Unmap().String(), portStr)
-				conn, dialErr := dialer.DialContext(ctx, network, target)
-				if dialErr == nil {
-					return conn, nil
-				}
-				lastErr = dialErr
-			}
-			return nil, lastErr
-		},
+func parseFetchedBody(body, id, tag, exclude string, remote bool) ([]model.Node, string, error) {
+	nodes, format, err := subparser.ParseSubscriptionContent(body, id, tag, exclude)
+	if err != nil && remote {
+		return nil, format, fmt.Errorf("%w；响应摘要：%s", err, subfetch.Summary(body))
 	}
-	return &http.Client{
-		Timeout:   20 * time.Second,
-		Transport: transport,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("订阅重定向次数过多")
-			}
-			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
-				return fmt.Errorf("禁止重定向至非 HTTP/HTTPS 协议")
-			}
-			return nil
-		},
-	}
-}
-
-func fetchSubscription(rawURL, userAgent string) (string, subparser.SubMeta, error) {
-	var meta subparser.SubMeta
-	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
-	if err != nil || (req.URL.Scheme != "https" && req.URL.Scheme != "http") || req.URL.Host == "" {
-		return "", meta, fmt.Errorf("无效的 HTTP/HTTPS 订阅地址")
-	}
-	hostOnly := req.URL.Hostname()
-	if idx := strings.IndexByte(hostOnly, '%'); idx >= 0 {
-		hostOnly = hostOnly[:idx]
-	}
-	if strings.EqualFold(hostOnly, "localhost") {
-		return "", meta, fmt.Errorf("禁止访问本机或内网私有地址 (SSRF 防护)")
-	}
-	if literal, parseErr := netip.ParseAddr(hostOnly); parseErr == nil && isDisallowedSubscriptionAddr(literal) {
-		return "", meta, fmt.Errorf("禁止访问本机或内网私有地址 (SSRF 防护)")
-	}
-	req.Header.Set("User-Agent", defaultString(userAgent, "clash.meta/1.18"))
-	client := newSafeSubscriptionClient()
-	defer client.CloseIdleConnections()
-	resp, err := client.Do(req)
-	if err != nil {
-		if strings.Contains(err.Error(), "SSRF 防护") || strings.Contains(err.Error(), "禁止") {
-			return "", meta, err
-		}
-		return "", meta, fmt.Errorf("无法连接订阅服务器，请检查当前网络或使用离线导入")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return "", meta, fmt.Errorf("订阅服务器返回 HTTP %d", resp.StatusCode)
-	}
-	const limit = 8 << 20
-	b, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil || len(b) > limit {
-		return "", meta, fmt.Errorf("订阅响应读取失败或超过 8 MiB")
-	}
-	return string(b), subparser.ParseUserInfoHeader(resp.Header.Get("Subscription-Userinfo")), nil
+	return nodes, format, err
 }
 
 func preserveNodeIDs(existing, fresh []model.Node, subID string) []model.Node {
@@ -1793,6 +1907,7 @@ func preserveNodeIDs(existing, fresh []model.Node, subID string) []model.Node {
 		fresh[i].Tag = prior[0].Tag
 		fresh[i].Enabled = prior[0].Enabled
 		fresh[i].LatencyMs = prior[0].LatencyMs
+		fresh[i].Alive = prior[0].Alive
 		fresh[i].CheckedAt = prior[0].CheckedAt
 		remaining[node.URI] = prior[1:]
 	}
@@ -1819,16 +1934,44 @@ func (s *Server) runSubscriptionScheduler() {
 	}
 }
 
+func (s *Server) recordSubError(sub model.Subscription, cause error) {
+	log.Printf("订阅 %s 更新失败：%v", sub.Tag, cause)
+	s.changeMu.Lock()
+	defer s.changeMu.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.state.Subscriptions {
+		v := &s.state.Subscriptions[i]
+		if v.ID == sub.ID && v.URL == sub.URL && v.LastError != cause.Error() {
+			prev := v.LastError
+			v.LastError = cause.Error()
+			if e := s.persistStateUnlocked(); e != nil {
+				v.LastError = prev
+				log.Printf("记录订阅错误失败：%v", e)
+			}
+			break
+		}
+	}
+}
+
 func (s *Server) refreshSingleSubBackground(sub model.Subscription) bool {
 	raw, meta, err := fetchSubscription(sub.URL, sub.UserAgent)
 	if err != nil {
+		s.recordSubError(sub, err)
 		return false
 	}
-	nodes, format, err := subparser.ParseSubscriptionContent(raw, sub.ID, sub.Tag, sub.ExcludeKeywords)
-	if err != nil || len(nodes) == 0 || !s.changeMu.TryLock() {
+	nodes, format, err := parseFetchedBody(raw, sub.ID, sub.Tag, sub.ExcludeKeywords, true)
+	if err != nil {
+		s.recordSubError(sub, err)
+		return false
+	}
+	if !s.changeMu.TryLock() {
 		return false
 	}
 	defer s.changeMu.Unlock()
+	if s.panelRestartPending {
+		return false
+	}
 
 	s.mu.RLock()
 	candidate := s.state.Clone()
@@ -1838,7 +1981,15 @@ func (s *Server) refreshSingleSubBackground(sub model.Subscription) bool {
 		if existing.ID != sub.ID || !existing.Enabled || strings.TrimSpace(existing.URL) != strings.TrimSpace(sub.URL) {
 			continue
 		}
+		if existing.Tag != sub.Tag || existing.ExcludeKeywords != sub.ExcludeKeywords {
+			reparsed, reformat, rerr := parseFetchedBody(raw, existing.ID, existing.Tag, existing.ExcludeKeywords, true)
+			if rerr != nil {
+				return false
+			}
+			nodes, format = reparsed, reformat
+		}
 		next := &candidate.Subscriptions[i]
+		next.LastError = ""
 		next.Format, next.NodeCount, next.UpdatedAt = format, len(nodes), time.Now().Format(time.RFC3339)
 		if meta.Total > 0 {
 			next.UsedUploadBytes, next.UsedDownloadBytes, next.TotalTrafficBytes, next.ExpireUnix = meta.Upload, meta.Download, meta.Total, meta.Expire
@@ -1859,16 +2010,26 @@ func (s *Server) refreshSingleSubBackground(sub model.Subscription) bool {
 		}
 	}
 	candidate.Nodes = append(kept, preserveNodeIDs(candidate.Nodes, nodes, sub.ID)...)
-	if compiler.ValidateOutbounds(candidate) != nil {
+	if s.validateOutbounds(candidate) != nil {
 		return false
 	}
-	oldConfig, _ := os.ReadFile(s.mgr.ConfigPath())
+	oldConfig, readErr := os.ReadFile(s.mgr.ConfigPath())
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return false
+	}
 	wasRunning := s.mgr.Stats().Running
-	if s.mgr.ApplyConfig(compiler.RenderConfig(candidate), wasRunning, false) != nil {
+	if s.mgr.ApplyConfig(s.renderConfig(candidate), wasRunning, false) != nil {
 		return false
 	}
 	s.mu.Lock()
 	previous := s.state.Clone()
+	candidate.Auth = previous.Auth
+	candidate.UpdateRepo = previous.UpdateRepo
+	candidate.GeoData = previous.GeoData
+	candidate.Snapshots = previous.Snapshots
+	if strings.TrimSpace(candidate.Version) == "" {
+		candidate.Version = defaultString(previous.Version, "2.0.0")
+	}
 	s.state = candidate
 	persistErr := s.persistStateUnlocked()
 	if persistErr != nil {
@@ -1881,6 +2042,7 @@ func (s *Server) refreshSingleSubBackground(sub model.Subscription) bool {
 		}
 		return false
 	}
+	s.syncTrackedEndpoints()
 	return true
 }
 

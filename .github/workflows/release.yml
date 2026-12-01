@@ -36,6 +36,13 @@ jobs:
           VERSION="$VER" DEFAULT_REPO="$GH_REPO" make build-all
           DAED_NEXT_VERSION="${VER#v}" sh ./scripts/package_release.sh
           echo "DAED_NEXT_VERSION=${VER#v}" >> "$GITHUB_ENV"
+      - name: Verify dedicated Linux probe process
+        run: |
+          mkdir -p "$RUNNER_TEMP/probe-worker"
+          ln -s "$PWD/dist/daed-next-linux-amd64" "$RUNNER_TEMP/probe-worker/daestudio-probe"
+          printf '%s\n' '{"Node":{"id":"worker-check","address":"127.0.0.1","port":443},"Timeout":4000000000,"Mark":256}' |
+            "$RUNNER_TEMP/probe-worker/daestudio-probe" -entry-probe |
+            jq -e '.id == "worker-check" and .status == "error" and .alive == false'
       - name: Build verified offline installers
         run: |
           python3 scripts/prepare_runtime.py

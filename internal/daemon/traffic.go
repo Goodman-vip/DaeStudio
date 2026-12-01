@@ -357,14 +357,54 @@ func (t *nodeTrafficTracker) Sample(running, mockMode bool, tickSeq uint64) map[
 	if err != nil {
 		return map[string]EndpointTraffic{}
 	}
-	defer f.Close()
+	parsed, truncated := scanConntrackFlows(f, trackedPorts, ipPortMap)
+	f.Close()
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !t.lastSample.IsZero() && now.Sub(t.lastSample) < 800*time.Millisecond {
 		return cloneTrafficMap(t.lastSnapshot)
 	}
-	return t.sampleFromReaderLocked(f, now, ipPortMap, trackedPorts, targetsCopy)
+	return t.applyScannedFlowsLocked(parsed, truncated, now, ipPortMap, targetsCopy)
+}
+
+type scannedFlow struct {
+	key    flowKey
+	bytes  flowBytes
+	active bool
+}
+
+func scanConntrackFlows(
+	r io.Reader,
+	trackedPorts map[uint16]struct{},
+	ipPortMap map[addrPortKey][]string,
+) ([]scannedFlow, bool) {
+	var out []scannedFlow
+	seen := make(map[flowKey]struct{}, 64)
+	scanner := bufio.NewScanner(r)
+	buf := make([]byte, 0, 64*1024)
+	scanner.Buffer(buf, 256*1024)
+
+	linesRead := 0
+	truncated := false
+	for scanner.Scan() {
+		linesRead++
+		if linesRead > 65536 {
+			truncated = true
+			break
+		}
+		line := scanner.Text()
+		fk, curBytes, active, ok := parseConntrackProxyFlow(line, trackedPorts, ipPortMap)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[fk]; dup {
+			continue
+		}
+		seen[fk] = struct{}{}
+		out = append(out, scannedFlow{key: fk, bytes: curBytes, active: active})
+	}
+	return out, truncated
 }
 
 func (t *nodeTrafficTracker) sampleFromReaderLocked(
@@ -374,46 +414,45 @@ func (t *nodeTrafficTracker) sampleFromReaderLocked(
 	trackedPorts map[uint16]struct{},
 	targets []EndpointTarget,
 ) map[string]EndpointTraffic {
+	parsed, truncated := scanConntrackFlows(r, trackedPorts, ipPortMap)
+	return t.applyScannedFlowsLocked(parsed, truncated, now, ipPortMap, targets)
+}
+
+func (t *nodeTrafficTracker) applyScannedFlowsLocked(
+	parsed []scannedFlow,
+	truncated bool,
+	now time.Time,
+	ipPortMap map[addrPortKey][]string,
+	targets []EndpointTarget,
+) map[string]EndpointTraffic {
 	var dt float64
 	if !t.lastSample.IsZero() {
 		dt = now.Sub(t.lastSample).Seconds()
 	}
 
 	nextFlows := make(map[flowKey]flowBytes, len(t.prevFlows)+16)
+	if truncated {
+		for fk, fb := range t.prevFlows {
+			nextFlows[fk] = fb
+		}
+	}
 	deltaTxByEP := make(map[string]uint64, len(targets))
 	deltaRxByEP := make(map[string]uint64, len(targets))
 	connsByEP := make(map[string]int, len(targets))
 	newlySeeded := make(map[addrPortKey]bool)
 
-	scanner := bufio.NewScanner(r)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 256*1024)
-
-	linesRead := 0
-	for scanner.Scan() {
-		linesRead++
-		if linesRead > 65536 {
-			break
-		}
-		line := scanner.Text()
-		fk, curBytes, active, ok := parseConntrackProxyFlow(line, trackedPorts, ipPortMap)
-		if !ok {
-			continue
-		}
-
+	for _, item := range parsed {
+		fk := item.key
+		curBytes := item.bytes
 		ap := addrPortKey{addr: fk.origDst, port: fk.origDport}
 		endpoints := ipPortMap[ap]
 		if len(endpoints) == 0 {
 			continue
 		}
 
-		// Avoid duplicates if kernel dumps identical tuple twice during table resize
-		if _, dup := nextFlows[fk]; dup {
-			continue
-		}
 		nextFlows[fk] = curBytes
 
-		if active {
+		if item.active {
 			for _, ep := range endpoints {
 				connsByEP[ep]++
 			}

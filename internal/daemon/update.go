@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"archive/zip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -84,24 +83,26 @@ func parseDgstSHA256(raw string) (string, bool) {
 	return "", false
 }
 
-// resolveCoreViaMirrorConsensus queries multiple independent mirrors concurrently for the official `.dgst` file
-// and requires at least two independent mirrors to agree on the exact 64-char SHA-256 digest before trusting it.
+// resolveCoreViaMirrorConsensus queries multiple independent operators concurrently for the official `.dgst` file
+// and requires at least two distinct operators to agree on the exact 64-char SHA-256 digest before trusting it.
 func resolveCoreViaMirrorConsensus(ctx context.Context, assetName string) (tag string, digest string, err error) {
 	if assetName == "" {
 		return "", "", fmt.Errorf("当前架构无可用发行包")
 	}
 	dgstOrig := "https://github.com/daeuniverse/dae/releases/latest/download/" + assetName + ".dgst"
+	candidates := buildGitHubAssetCandidates(dgstOrig, true)
 	type dgstRes struct {
-		hash string
-		tag  string
+		hash     string
+		tag      string
+		operator string
 	}
 	subCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
-	ch := make(chan dgstRes, len(githubAssetMirrorPrefixes))
-	for _, pfx := range githubAssetMirrorPrefixes {
-		urlStr := pfx + dgstOrig
-		go func(u string) {
+	ch := make(chan dgstRes, len(candidates))
+	for _, urlStr := range candidates {
+		op := mirrorOperatorOf(hostOfURL(urlStr))
+		go func(u, operator string) {
 			body, finalURL, fetchErr := fetchGitHubSingleURL(subCtx, u, 8*time.Second)
 			if fetchErr != nil {
 				ch <- dgstRes{}
@@ -118,34 +119,38 @@ func resolveCoreViaMirrorConsensus(ctx context.Context, assetName string) (tag s
 				if m := releaseTagInURL.FindStringSubmatch(finalURL); len(m) == 2 {
 					t = m[1]
 				}
-				ch <- dgstRes{hash: h, tag: t}
+				ch <- dgstRes{hash: h, tag: t, operator: operator}
 				return
 			}
 			ch <- dgstRes{}
-		}(urlStr)
+		}(urlStr, op)
 	}
 
-	counts := map[string]int{}
-	var agreedHash, detectedTag string
-	for i := 0; i < len(githubAssetMirrorPrefixes); i++ {
+	opsByHash := map[string]map[string]bool{}
+	tagByHash := map[string]string{}
+	var agreedHash string
+	for i := 0; i < len(candidates); i++ {
 		res := <-ch
 		if res.hash == "" {
 			continue
 		}
-		counts[res.hash]++
-		if res.tag != "" && detectedTag == "" {
-			detectedTag = res.tag
+		if opsByHash[res.hash] == nil {
+			opsByHash[res.hash] = map[string]bool{}
 		}
-		if counts[res.hash] >= 2 {
+		opsByHash[res.hash][res.operator] = true
+		if res.tag != "" && tagByHash[res.hash] == "" {
+			tagByHash[res.hash] = res.tag
+		}
+		if len(opsByHash[res.hash]) >= 2 {
 			agreedHash = res.hash
 			cancel()
 			break
 		}
 	}
 	if agreedHash == "" {
-		return "", "", fmt.Errorf("无法从官方 API 及备用镜像获取一致的内核 SHA-256 校验值")
+		return "", "", fmt.Errorf("无法从官方 API 及独立备用镜像获取一致的内核 SHA-256 校验值")
 	}
-	return detectedTag, agreedHash, nil
+	return tagByHash[agreedHash], agreedHash, nil
 }
 
 func (m *Manager) CheckCore(ctx context.Context) (CoreRelease, error) {
@@ -311,7 +316,17 @@ func (m *Manager) InstallCore(ctx context.Context, version string) (resultErr er
 	if err := m.requireBTF(); err != nil {
 		return err
 	}
+	if err := checkDownloadSpace(); err != nil {
+		return err
+	}
 	release, err := m.CheckCore(ctx)
+	if err != nil && ctx.Err() == nil && !m.IsCoreInstalled() && (version == "" || version == "latest") {
+		if fallback, ok := bundledCoreRelease(); ok && !m.mockMode && !isPackagedCore() && (m.daeBin == "dae" || m.daeBin == "/usr/bin/dae" || m.daeBin == "/usr/local/bin/dae") {
+			release = fallback
+			err = nil
+			m.appendLog("warn", "版本查询失败，使用安装包锁定的官方版本 "+fallback.Latest)
+		}
+	}
 	if err != nil {
 		m.appendLog("error", "查询官方 dae 内核版本失败: "+err.Error())
 		return err
@@ -343,6 +358,9 @@ func (m *Manager) InstallCore(ctx context.Context, version string) (resultErr er
 		return err
 	}
 
+	return m.publishCore(ctx, release, targetBin, hadPrevious, dir, candidate, true)
+}
+func (m *Manager) publishCore(ctx context.Context, release CoreRelease, targetBin string, hadPrevious bool, dir, candidate string, online bool) error {
 	out, err := runCommand(8*time.Second, candidate, "--version")
 	var installedVersion string
 	fmt.Sscanf(string(out), "dae version %s", &installedVersion)
@@ -352,7 +370,7 @@ func (m *Manager) InstallCore(ctx context.Context, version string) (resultErr er
 
 	// Ensure geoip.dat and geosite.dat exist before running `dae validate -c config.dae` on fresh installs!
 	geoSt := m.InspectGeoData(model.DefaultGeoDataConfig())
-	if !geoSt.GeoIP.Exists || !geoSt.GeoSite.Exists {
+	if online && (!geoSt.GeoIP.Exists || !geoSt.GeoSite.Exists) {
 		m.setCoreInstallState(true, "正在从加速 CDN 自动下载并校验 geoip.dat / geosite.dat 分流库…")
 		m.appendLog("info", "检测到缺失 GeoIP / GeoSite 分流数据库，正在自动下载补齐…")
 		if _, geoErr := m.UpdateGeoData(ctx, model.DefaultGeoDataConfig(), "all"); geoErr != nil {
@@ -370,6 +388,9 @@ func (m *Manager) InstallCore(ctx context.Context, version string) (resultErr er
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
 
 	backup := targetBin + ".daestudio-previous"
 	if hadPrevious {
@@ -401,6 +422,9 @@ func (m *Manager) InstallCore(ctx context.Context, version string) (resultErr er
 	}
 
 	if !wasRunning {
+		if hadPrevious {
+			_ = os.Remove(backup)
+		}
 		m.appendLog("info", fmt.Sprintf("已成功安装 dae %s 至 %s（含自启服务与分流数据库）", installedVersion, targetBin))
 		return nil
 	}
@@ -415,6 +439,9 @@ func (m *Manager) InstallCore(ctx context.Context, version string) (resultErr er
 			return fmt.Errorf("新版启动失败，已恢复旧内核: %w", err)
 		}
 		return fmt.Errorf("内核启动失败: %w", err)
+	}
+	if hadPrevious {
+		_ = os.Remove(backup)
 	}
 	m.appendLog("info", fmt.Sprintf("已升级并重启 dae %s", installedVersion))
 	return nil
@@ -462,12 +489,23 @@ func (m *Manager) BootstrapEnvironment(ctx context.Context) error {
 }
 
 func (m *Manager) restartUpdatedCore(targetBin string) error {
-	if _, err := os.Stat(daemonInit); err == nil {
-		if _, err := runCommand(15*time.Second, daemonInit, "restart"); err != nil {
+	m.mu.Lock()
+	ownsChild := m.cmd != nil
+	m.mu.Unlock()
+
+	if ownsChild {
+		if err := m.Stop(); err != nil {
+			return err
+		}
+		if err := m.startCurrentConfig(); err != nil {
+			return err
+		}
+	} else if _, err := os.Stat(daemonInit); err == nil {
+		if _, err := runCommand(25*time.Second, daemonInit, "restart"); err != nil {
 			return err
 		}
 	} else if !isOpenWrtHost() && hasSystemdDaeUnit() {
-		if _, err := runCommand(15*time.Second, "systemctl", "restart", "dae"); err != nil {
+		if _, err := runCommand(25*time.Second, "systemctl", "restart", "dae"); err != nil {
 			return err
 		}
 	} else {
@@ -479,9 +517,13 @@ func (m *Manager) restartUpdatedCore(targetBin string) error {
 		return err
 	}
 	var lastPID int
-	for i := 0; i < 10; i++ {
+	for i := 0; i < 15; i++ {
 		time.Sleep(time.Second)
 		pid := detectDaePID()
+		if pid <= 0 {
+			lastPID = 0
+			continue
+		}
 		proc, err := os.Stat(fmt.Sprintf("/proc/%d/exe", pid))
 		if err == nil && os.SameFile(target, proc) {
 			if lastPID == pid {
@@ -496,7 +538,7 @@ func (m *Manager) restartUpdatedCore(targetBin string) error {
 }
 
 func (m *Manager) stageCoreWithFallback(ctx context.Context, release CoreRelease, archive, candidate string) error {
-	candidates := buildGitHubAssetCandidates(release.assetURL, detectDaePID() == 0)
+	candidates := coreURLs(ctx, release)
 	var lastErr error
 	for idx, u := range candidates {
 		if ctx.Err() != nil {
@@ -518,6 +560,26 @@ func (m *Manager) stageCoreWithFallback(ctx context.Context, release CoreRelease
 }
 
 func stageCoreFromURL(ctx context.Context, assetURL, expectedDigest, archive, candidate string) error {
+	if opts, _ := ctx.Value(coreRouteKey{}).(routeOptions); opts.proxy != nil {
+		cmd := exec.CommandContext(ctx, "curl", "-q", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--max-redirs", "5", "--connect-timeout", "8", "--max-time", "90", "--speed-limit", "24576", "--speed-time", "12", "--max-filesize", "100663296", "-x", opts.proxy.String(), "--output", archive, "--", assetURL)
+		if out, e := cmd.CombinedOutput(); e != nil {
+			return fmt.Errorf("代理下载失败：%w %s", e, strings.TrimSpace(string(out)))
+		}
+		f, e := os.Open(archive)
+		if e != nil {
+			return e
+		}
+		defer f.Close()
+		h := sha256.New()
+		n, e := io.Copy(h, io.LimitReader(f, coreMaxSize+1))
+		if e != nil {
+			return e
+		}
+		if n > coreMaxSize || hex.EncodeToString(h.Sum(nil)) != expectedDigest {
+			return fmt.Errorf("发行包大小或 SHA-256 校验失败")
+		}
+		return extractCore(archive, candidate)
+	}
 	body, _, err := fetchGitHubSingleURL(ctx, assetURL, 90*time.Second)
 	if err != nil {
 		return err
@@ -530,28 +592,7 @@ func stageCoreFromURL(ctx context.Context, assetURL, expectedDigest, archive, ca
 	if hex.EncodeToString(digest.Sum(nil)) != expectedDigest {
 		return fmt.Errorf("发行包 SHA-256 校验未通过")
 	}
-	z, err := zip.OpenReader(archive)
-	if err != nil {
-		return err
-	}
-	defer z.Close()
-	for _, entry := range z.File {
-		name := filepath.Base(entry.Name)
-		if (name != "dae" && name != strings.TrimSuffix(coreAssetName(), ".zip")) || !entry.Mode().IsRegular() {
-			continue
-		}
-		r, err := entry.Open()
-		if err != nil {
-			return err
-		}
-		writeErr := writeCoreFile(candidate, r, 0o755)
-		closeErr := r.Close()
-		if writeErr != nil {
-			return writeErr
-		}
-		return closeErr
-	}
-	return fmt.Errorf("发行包中未找到 dae 可执行文件")
+	return extractCore(archive, candidate)
 }
 
 func writeCoreFile(path string, r io.Reader, mode os.FileMode) error {

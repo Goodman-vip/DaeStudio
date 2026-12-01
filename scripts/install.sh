@@ -58,18 +58,24 @@ elif [ -f "$SCRIPT_DIR/daed-next" ]; then
 elif [ -n "$REPO" ]; then
     echo "[下载] 正在获取 DaeStudio ($ARCH) 二进制与 SHA-256 校验文件..."
     DL_OK=0
+    SUM_URL="https://github.com/$REPO/releases/latest/download/SHA256SUMS"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 7 --max-time 90 "$SUM_URL" -o "$INSTALL_TMP/SHA256SUMS"
+    else
+        wget -q -T 90 -O "$INSTALL_TMP/SHA256SUMS" "$SUM_URL"
+    fi
+    EXPECTED="$(awk -v name="daed-next-linux-$ARCH" '$2 == name {print $1}' "$INSTALL_TMP/SHA256SUMS")"
+    if ! printf '%s\n' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$'; then
+        echo "[错误] 官方校验清单缺少当前架构摘要"; exit 1
+    fi
     for PFX in "https://gh-proxy.com/" "https://hk.gh-proxy.com/" "https://ghfast.top/" ""; do
         BIN_URL="${PFX}https://github.com/$REPO/releases/latest/download/daed-next-linux-$ARCH"
-        SUM_URL="${PFX}https://github.com/$REPO/releases/latest/download/SHA256SUMS"
-        rm -f "$INSTALL_TMP/daed-next-bin" "$INSTALL_TMP/SHA256SUMS"
+        rm -f "$INSTALL_TMP/daed-next-bin"
         if command -v curl >/dev/null 2>&1; then
-            curl -fsSL --connect-timeout 7 --max-time 90 "$SUM_URL" -o "$INSTALL_TMP/SHA256SUMS" 2>/dev/null || continue
             curl -fsSL --connect-timeout 7 --max-time 120 "$BIN_URL" -o "$INSTALL_TMP/daed-next-bin" 2>/dev/null || continue
         else
-            wget -q -T 20 -O "$INSTALL_TMP/SHA256SUMS" "$SUM_URL" 2>/dev/null || continue
             wget -q -T 90 -O "$INSTALL_TMP/daed-next-bin" "$BIN_URL" 2>/dev/null || continue
         fi
-        EXPECTED="$(awk -v name="daed-next-linux-$ARCH" '$2 == name {print $1}' "$INSTALL_TMP/SHA256SUMS")"
         ACTUAL="$(sha256sum "$INSTALL_TMP/daed-next-bin" | awk '{print $1}')"
         if [ -n "$EXPECTED" ] && [ "$EXPECTED" = "$ACTUAL" ]; then
             BIN_SRC="$INSTALL_TMP/daed-next-bin"
@@ -179,7 +185,7 @@ DAEINITEOF
         echo "[补齐] 已自动创建 /etc/init.d/dae 系统守护脚本"
     fi
 
-    if [ ! -f /etc/config/dae ] || ! grep -q "config dae 'config'" /etc/config/dae 2>/dev/null; then
+    if [ ! -e /etc/config/dae ] && [ ! -L /etc/config/dae ]; then
         cat << 'DAECFG' > /etc/config/dae
 config dae 'config'
 	option enabled '1'
@@ -190,77 +196,10 @@ DAECFG
         chmod 0600 /etc/config/dae
     fi
 
-    cat << 'INITEOF' > /etc/init.d/daed-next
-#!/bin/sh /etc/rc.common
-START=99
-STOP=10
-USE_PROCD=1
-
-PROG="/usr/bin/daed-next"
-DATA_DIR="/etc/dae/daed-next"
-CONF_FILE="/etc/dae/config.dae"
-
-start_service() {
-    mkdir -p "$DATA_DIR"
-    procd_open_instance
-    procd_set_param command "$PROG" -listen ":2023" -data "$DATA_DIR" -config "$CONF_FILE" -dae-bin "/usr/bin/dae"
-    procd_set_param limits memlock="unlimited" nofile="1048576 1048576"
-    procd_set_param respawn
-    procd_set_param stdout 1
-    procd_set_param stderr 1
-    procd_close_instance
-}
-INITEOF
-    chmod 0755 /etc/init.d/daed-next
-
-    # Install LuCI Menu entry if LuCI is present
-    if [ -d /usr/share/luci/menu.d ]; then
-        mkdir -p /usr/share/luci/menu.d /usr/share/rpcd/acl.d /www/luci-static/resources/view/daed-next
-        cat << 'MENUEOF' > /usr/share/luci/menu.d/luci-app-daed-next.json
-{
-  "admin/services/daed-next": {
-    "title": "DaeStudio 面板",
-    "order": 15,
-    "action": { "type": "view", "path": "daed-next/main" },
-    "depends": { "acl": [ "luci-app-daed-next" ] }
-  }
-}
-MENUEOF
-        cat << 'ACLEOF' > /usr/share/rpcd/acl.d/luci-app-daed-next.json
-{
-  "luci-app-daed-next": {
-    "description": "Grant access to DaeStudio LuCI view",
-    "read": { "ubus": { "luci": ["*"] } }
-  }
-}
-ACLEOF
-        cat << 'VIEWEOF' > /www/luci-static/resources/view/daed-next/main.js
-'use strict';
-'require view';
-return view.extend({
-	render: function() {
-		var panelUrl = 'http://' + window.location.hostname + ':2023';
-		var isHttps = window.location.protocol === 'https:';
-		return E('div', { 'style': 'display:flex;flex-direction:column;gap:10px;height:calc(100vh - 110px);min-height:680px;' }, [
-			E('div', { 'style': 'display:flex;align-items:center;justify-content:space-between;padding:8px 14px;background:#141923;color:#e6edf3;border-radius:8px;' }, [
-				E('div', { 'style': 'font-weight:600;font-size:13.5px;' }, 'DaeStudio · dae 控制中心'),
-				E('a', { 'href': panelUrl, 'target': '_blank', 'rel': 'noopener noreferrer', 'class': 'cbi-button cbi-button-action', 'style': 'text-decoration:none;' }, '全屏打开面板 (:2023)')
-			]),
-			isHttps
-				? E('div', { 'style': 'padding:28px;border:1px solid rgba(128,128,128,0.2);border-radius:10px;background:#0b0e14;color:#cbd5e1;text-align:center;' }, [
-					E('p', { 'style': 'margin:0 0 12px;' }, '当前 LuCI 为 HTTPS 访问，请点击下方按钮独立打开 HTTP (:2023) 面板：'),
-					E('a', { 'href': panelUrl, 'target': '_blank', 'rel': 'noopener noreferrer', 'class': 'cbi-button cbi-button-apply', 'style': 'text-decoration:none;' }, '打开 ' + panelUrl)
-				])
-				: E('iframe', { 'src': panelUrl, 'style': 'width:100%;flex:1;border:1px solid rgba(128,128,128,0.2);border-radius:10px;background:#0b0e14;' })
-		]);
-	},
-	handleSaveApply: null, handleSave: null, handleReset: null
-});
-VIEWEOF
-        rm -f /tmp/luci-indexcache*
-        rm -rf /tmp/luci-modulecache/*
-        /etc/init.d/rpcd reload </dev/null >/dev/null 2>&1 || true
-    fi
+    /usr/bin/daed-next -install-openwrt-files
+    rm -f /tmp/luci-indexcache*
+    rm -rf /tmp/luci-modulecache/*
+    /etc/init.d/rpcd reload </dev/null >/dev/null 2>&1 || true
 
     echo "[3/5] 正在检测 dae 内核与 GeoIP / GeoSite 分流数据库..."
     if [ -x /usr/bin/dae ] && [ -f /usr/share/dae/geoip.dat ] && [ -f /usr/share/dae/geosite.dat ]; then

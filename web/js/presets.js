@@ -135,7 +135,8 @@ export function matchNodesForGroup(group, allNodes) {
     const simpleMatch = raw.match(/^filter:\s*name\(([^:'"]+)\)$/);
     if (simpleMatch) {
       const tags = new Set(simpleMatch[1].split(",").map((s) => s.trim()).filter(Boolean));
-      const subset = enabledNodes.filter((n) => tags.has(n.tag));
+      const aliases = computeNodeAliases(enabledNodes);
+      const subset = enabledNodes.filter((n, idx) => tags.has(n.tag) || tags.has(aliases[idx]));
       return subset;
     }
     return enabledNodes;
@@ -160,7 +161,7 @@ export function matchNodesForGroup(group, allNodes) {
   return enabledNodes.filter((n) => {
     if (manualSet.has(n.tag)) return true;
     if (!hasDynamic && manualSet.size > 0) return false;
-    if (subIds.size > 0 && !subIds.has(n.subId)) return false;
+    if (subIds.size > 0 && !subIds.has(n.subId || "__manual")) return false;
     if (subSet.size > 0 && !subSet.has(n.subTag)) return false;
     if (regions.size > 0) {
       const nr = (n.region || "").toUpperCase();
@@ -221,28 +222,21 @@ export function buildGroupFilterPreview(group, activeNodes = [], subs = []) {
     }
   }
   if (group.mode === "raw") return group.rawFilterDsl || "";
-  const f = group.filter || {};
-  const parts = [];
-  if (f.subIds?.length) {
-    const resolvedTags = f.subIds
-      .map((id) => (subs || []).find((s) => s.id === id)?.tag || id)
-      .filter(Boolean);
-    if (resolvedTags.length) parts.push(`subtag(${resolvedTags.join(", ")})`);
-  } else if (f.subTags?.length) {
-    parts.push(`subtag(${f.subTags.join(", ")})`);
+  const selected = new Set(matchNodesForGroup(group, activeNodes));
+  const names = activeNodes.flatMap((n,i)=>selected.has(n)?[aliases[i]]:[]);
+  if (!names.length) return "filter: name(regex: '^$')";
+  if (names.length === activeNodes.length) return "# 匹配全部启用节点";
+  let clause="name("+names.join(", ")+")";
+  if (group.filter?.subIds?.length) {
+    const sourceNodes=new Set(matchNodesForGroup({filter:{subIds:group.filter.subIds,manualNodeTags:group.filter.manualNodeTags}},activeNodes));
+    if(sourceNodes.size>names.length && sourceNodes.size<activeNodes.length) {
+      const sources=activeNodes.flatMap((n,i)=>sourceNodes.has(n)?[aliases[i]]:[]);
+      const others=new Set(matchNodesForGroup({...group,filter:{...group.filter,subIds:[]}},activeNodes));
+      clause="name("+sources.join(", ")+") && name("+activeNodes.flatMap((n,i)=>others.has(n)?[aliases[i]]:[]).join(", ")+")";
+    }
   }
-  if (f.regions?.length) {
-    const pats = f.regions.map((r) => REGION_OPTIONS.find((o) => o.code === r)?.regex || r);
-    parts.push(`name(regex: '${pats.join("|")}')`);
-  }
-  for (const kw of f.includeKeywords || []) if (kw.trim()) parts.push(`name(keyword: '${kw.trim()}')`);
-  if (f.includeRegex?.trim()) parts.push(`name(regex: '${f.includeRegex.trim()}')`);
-  for (const kw of f.excludeKeywords || []) if (kw.trim()) parts.push(`!name(keyword: '${kw.trim()}')`);
-  if (f.excludeRegex?.trim()) parts.push(`!name(regex: '${f.excludeRegex.trim()}')`);
-  const lines = [];
-  if (parts.length) lines.push(`filter: ${parts.join(" && ")}`);
-  if (f.manualNodeTags?.length) lines.push(`filter: name(${f.manualNodeTags.join(", ")})`);
-  return lines.join("\n") || "# 默认匹配全部可用节点";
+  return "filter: "+clause;
+
 }
 
 export function renderRuleExprText(rule) {

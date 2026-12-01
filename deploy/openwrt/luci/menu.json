@@ -1,10 +1,10 @@
 {
-  "admin/services/daed-next": {
+  "admin/services/daestudio": {
     "title": "DaeStudio 面板",
     "order": 15,
     "action": {
       "type": "view",
-      "path": "daed-next/main"
+      "path": "daed-next/main-4bbf7676"
     },
     "depends": {
       "acl": [

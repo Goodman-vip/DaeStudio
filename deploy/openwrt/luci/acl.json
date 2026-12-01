@@ -3,7 +3,26 @@
     "description": "Grant access to DaeStudio (daed-next) LuCI view",
     "read": {
       "ubus": {
-        "luci": ["*"]
+        "luci.daestudio": [
+          "list_openclash_configs",
+          "read_openclash_config",
+          "core_logs"
+        ]
+      }
+    },
+    "write": {
+      "cgi-io": [
+        "upload"
+      ],
+      "file": {
+        "/tmp/daestudio_upload": [
+          "write"
+        ]
+      },
+      "ubus": {
+        "luci.daestudio": [
+          "fetch_subscription"
+        ]
       }
     }
   }

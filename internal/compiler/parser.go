@@ -129,6 +129,10 @@ func ParseRoutingDSL(dsl string) ([]model.RoutingRule, string) {
 			continue
 		}
 		line = stripInlineComment(line)
+		if line == ProbeDirectRule {
+			pendingComment = ""
+			continue
+		}
 		if strings.HasPrefix(line, "fallback:") {
 			fallback = strings.TrimSpace(strings.TrimPrefix(line, "fallback:"))
 			pendingComment = ""
@@ -160,8 +164,9 @@ func parseSingleRoutingLine(line, comment string, idx int, enabled bool) (model.
 	var conds []model.RoutingCondition
 	allParsed := true
 	for _, seg := range splitTopLevelAnd(lhs) {
-		m := condItemRe.FindStringSubmatch(strings.TrimSpace(seg))
-		if len(m) == 4 {
+		seg = strings.TrimSpace(seg)
+		m := condItemRe.FindStringSubmatch(seg)
+		if len(m) == 4 && isSingleBalancedCall(m[3]) {
 			conds = append(conds, model.RoutingCondition{
 				Negate: m[1] == "!",
 				Field:  m[2],
@@ -324,7 +329,13 @@ func ParseConfigDAE(cfg string, base model.AppState) (model.AppState, error) {
 			aliasToResolvedNode[kv.Key] = manual
 		}
 
-		// Preserve disabled subscription nodes (or nodes from disabled subscriptions) without duplicating enabled ones
+		// Preserve disabled manual and subscription nodes without duplicating enabled ones
+		usedManualIDs := map[string]bool{}
+		for _, n := range nextNodes {
+			if n.SubID == "" {
+				usedManualIDs[n.ID] = true
+			}
+		}
 		disabledSubs := map[string]bool{}
 		for _, s := range st.Subscriptions {
 			if !s.Enabled {
@@ -339,106 +350,24 @@ func ParseConfigDAE(cfg string, base model.AppState) (model.AppState, error) {
 					cp.Enabled = false
 				}
 				nextNodes = append(nextNodes, cp)
+			} else if old.SubID == "" && !old.Enabled && !usedManualIDs[old.ID] {
+				nextNodes = append(nextNodes, old)
 			}
 		}
 		st.Nodes = nextNodes
 
-		// Parse group block in exact declaration order and bind single-node fixed pins back to PinnedNodeID
 		if grpBody, ok := blocks["group"]; ok {
-			orderedGroups := extractOrderedBlocks(grpBody)
-			if len(orderedGroups) > 0 {
-				var newGroups []model.Group
-				for idx, gb := range orderedGroups {
-					grp := model.Group{
-						ID:      fmt.Sprintf("grp-imp-%d", idx+1),
-						Name:    gb.Name,
-						Enabled: true,
-						Policy:  "min_moving_avg",
-						Mode:    "raw",
-					}
-					for _, prevG := range base.Groups {
-						if prevG.Name == gb.Name {
-							grp.ID = prevG.ID
-							grp.Description = prevG.Description
-							break
-						}
-					}
-					var filters []string
-					for _, line := range strings.Split(gb.Body, "\n") {
-						t := strings.TrimSpace(stripInlineComment(line))
-						if strings.HasPrefix(t, "filter:") {
-							filters = append(filters, t)
-						} else if strings.HasPrefix(t, "policy:") {
-							p := strings.TrimSpace(strings.TrimPrefix(t, "policy:"))
-							if m := fixedIndexRe.FindStringSubmatch(p); len(m) == 2 {
-								grp.Policy = "fixed"
-								grp.FixedIndex, _ = strconv.Atoi(m[1])
-							} else if strings.HasPrefix(p, "fixed(") {
-								grp.Policy = "fixed"
-							} else {
-								grp.Policy = p
-							}
-						}
-					}
-					grp.RawFilterDSL = strings.Join(filters, "\n")
-					if grp.Policy == "fixed" && grp.FixedIndex == 0 && len(filters) == 1 {
-						if m := singleNameRe.FindStringSubmatch(filters[0]); len(m) == 2 {
-							if targetNode, ok := aliasToResolvedNode[m[1]]; ok {
-								grp.PinnedNodeID = targetNode.ID
-								grp.PinnedNodeTag = targetNode.Tag
-								grp.Mode = "smart"
-							}
-						}
-					}
-					newGroups = append(newGroups, grp)
-				}
+			if newGroups := parseGroupsBlock(grpBody, base.Groups, aliasToResolvedNode); len(newGroups) > 0 {
 				st.Groups = newGroups
 			}
 		}
 	} else if grpBody, ok := blocks["group"]; ok {
-		orderedGroups := extractOrderedBlocks(grpBody)
-		if len(orderedGroups) > 0 {
-			var newGroups []model.Group
-			for idx, gb := range orderedGroups {
-				grp := model.Group{
-					ID:      fmt.Sprintf("grp-imp-%d", idx+1),
-					Name:    gb.Name,
-					Enabled: true,
-					Policy:  "min_moving_avg",
-					Mode:    "raw",
-				}
-				for _, prevG := range base.Groups {
-					if prevG.Name == gb.Name {
-						grp.ID = prevG.ID
-						grp.Description = prevG.Description
-						break
-					}
-				}
-				var filters []string
-				for _, line := range strings.Split(gb.Body, "\n") {
-					t := strings.TrimSpace(stripInlineComment(line))
-					if strings.HasPrefix(t, "filter:") {
-						filters = append(filters, t)
-					} else if strings.HasPrefix(t, "policy:") {
-						p := strings.TrimSpace(strings.TrimPrefix(t, "policy:"))
-						if m := fixedIndexRe.FindStringSubmatch(p); len(m) == 2 {
-							grp.Policy = "fixed"
-							grp.FixedIndex, _ = strconv.Atoi(m[1])
-						} else if strings.HasPrefix(p, "fixed(") {
-							grp.Policy = "fixed"
-						} else {
-							grp.Policy = p
-						}
-					}
-				}
-				grp.RawFilterDSL = strings.Join(filters, "\n")
-				newGroups = append(newGroups, grp)
-			}
+		if newGroups := parseGroupsBlock(grpBody, base.Groups, nil); len(newGroups) > 0 {
 			st.Groups = newGroups
 		}
 	}
 
-	isDirectPlaceholder := strings.Contains(cfg, "[DirectWithoutNodes]") && base.DirectWithoutNodes && len(st.Nodes) == 0
+	isDirectPlaceholder := strings.Contains(cfg, "[DirectWithoutNodes]") && base.DirectWithoutNodes && len(EnabledNodes(st)) == 0
 
 	if dnsBody, ok := blocks["dns"]; ok {
 		if isDirectPlaceholder {
@@ -451,6 +380,9 @@ func ParseConfigDAE(cfg string, base model.AppState) (model.AppState, error) {
 				candDNS.RequestFallback == candDNS.Upstreams[0].Tag
 			if isUntouchedPlaceholderDNS {
 				st.DNS.Bind = candDNS.Bind
+				if candDNS.IpVersionPrefer > 0 {
+					st.DNS.IpVersionPrefer = candDNS.IpVersionPrefer
+				}
 			} else {
 				st.DNS = candDNS
 			}
@@ -484,6 +416,121 @@ func (k kvPair) CommentOrKey() string {
 	return k.Key
 }
 
+func parseGroupsBlock(grpBody string, baseGroups []model.Group, aliasToResolvedNode map[string]model.Node) []model.Group {
+	orderedGroups := extractOrderedBlocks(grpBody)
+	if len(orderedGroups) == 0 {
+		return nil
+	}
+	var newGroups []model.Group
+	for idx, gb := range orderedGroups {
+		grp := model.Group{
+			ID:      fmt.Sprintf("grp-imp-%d", idx+1),
+			Name:    gb.Name,
+			Enabled: true,
+			Policy:  "min_moving_avg",
+			Mode:    "raw",
+		}
+		for _, prevG := range baseGroups {
+			if prevG.Name == gb.Name {
+				grp.ID = prevG.ID
+				grp.Description = prevG.Description
+				break
+			}
+		}
+		var filters []string
+		for _, line := range strings.Split(gb.Body, "\n") {
+			t := strings.TrimSpace(stripInlineComment(line))
+			switch {
+			case strings.HasPrefix(t, "filter:"):
+				filters = append(filters, t)
+			case strings.HasPrefix(t, "policy:"):
+				p := strings.TrimSpace(strings.TrimPrefix(t, "policy:"))
+				if m := fixedIndexRe.FindStringSubmatch(p); len(m) == 2 {
+					grp.Policy = "fixed"
+					grp.FixedIndex, _ = strconv.Atoi(m[1])
+				} else if strings.HasPrefix(p, "fixed(") {
+					grp.Policy = "fixed"
+				} else {
+					grp.Policy = p
+				}
+			case strings.HasPrefix(t, "tcp_check_url:"):
+				grp.TcpCheckUrl = unquoteDSLValue(strings.TrimPrefix(t, "tcp_check_url:"))
+			case strings.HasPrefix(t, "tcp_check_http_method:"):
+				grp.TcpCheckHttpMethod = unquoteDSLValue(strings.TrimPrefix(t, "tcp_check_http_method:"))
+			case strings.HasPrefix(t, "udp_check_dns:"):
+				grp.UdpCheckDns = unquoteDSLValue(strings.TrimPrefix(t, "udp_check_dns:"))
+			case strings.HasPrefix(t, "check_interval:"):
+				grp.CheckInterval = unquoteDSLValue(strings.TrimPrefix(t, "check_interval:"))
+			case strings.HasPrefix(t, "check_tolerance:"):
+				grp.CheckTolerance = unquoteDSLValue(strings.TrimPrefix(t, "check_tolerance:"))
+			}
+		}
+		grp.RawFilterDSL = strings.Join(filters, "\n")
+		if aliasToResolvedNode != nil && grp.Policy == "fixed" && grp.FixedIndex == 0 && len(filters) == 1 {
+			if m := singleNameRe.FindStringSubmatch(filters[0]); len(m) == 2 {
+				if targetNode, ok := aliasToResolvedNode[m[1]]; ok {
+					grp.PinnedNodeID = targetNode.ID
+					grp.PinnedNodeTag = targetNode.Tag
+					grp.Mode = "smart"
+				}
+			}
+		}
+		newGroups = append(newGroups, grp)
+	}
+	return newGroups
+}
+
+func isSingleBalancedCall(inner string) bool {
+	depth := 0
+	quote := byte(0)
+	for i := 0; i < len(inner); i++ {
+		ch := inner[i]
+		if ch == '\\' && quote != 0 && i+1 < len(inner) {
+			i++
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			if quote == 0 {
+				quote = ch
+			} else if quote == ch {
+				quote = 0
+			}
+			continue
+		}
+		if quote == 0 {
+			if ch == '(' {
+				depth++
+			} else if ch == ')' {
+				depth--
+				if depth < 0 {
+					return false
+				}
+			}
+		}
+	}
+	return depth == 0 && quote == 0
+}
+
+func unquoteDSLValue(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '\'' && s[len(s)-1] == '\'') || (s[0] == '"' && s[len(s)-1] == '"')) {
+		quote := s[0]
+		inner := s[1 : len(s)-1]
+		var b strings.Builder
+		b.Grow(len(inner))
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) && (inner[i+1] == quote || inner[i+1] == '\\') {
+				b.WriteByte(inner[i+1])
+				i++
+				continue
+			}
+			b.WriteByte(inner[i])
+		}
+		return b.String()
+	}
+	return s
+}
+
 func parseKeyValueBlock(body string) []kvPair {
 	var out []kvPair
 	var comment string
@@ -497,9 +544,21 @@ func parseKeyValueBlock(body string) []kvPair {
 			continue
 		}
 		t = stripInlineComment(t)
+		if t == "" {
+			continue
+		}
+		// Anonymous quoted or unquoted URI (e.g. 'vless://...' or vless://...) without a key: prefix
+		if t[0] == '\'' || t[0] == '"' {
+			val := unquoteDSLValue(t)
+			if strings.Contains(val, "://") {
+				out = append(out, kvPair{Key: fmt.Sprintf("item_%d", len(out)+1), Val: val, Comment: comment})
+			}
+			comment = ""
+			continue
+		}
 		idx := strings.Index(t, ":")
-		if idx <= 0 {
-			val := strings.Trim(t, "'\"")
+		if idx <= 0 || strings.HasPrefix(t[idx:], "://") {
+			val := unquoteDSLValue(t)
 			if strings.Contains(val, "://") {
 				out = append(out, kvPair{Key: fmt.Sprintf("item_%d", len(out)+1), Val: val, Comment: comment})
 			}
@@ -507,7 +566,7 @@ func parseKeyValueBlock(body string) []kvPair {
 			continue
 		}
 		key := strings.TrimSpace(t[:idx])
-		val := strings.Trim(strings.TrimSpace(t[idx+1:]), "'\"")
+		val := unquoteDSLValue(t[idx+1:])
 		out = append(out, kvPair{Key: key, Val: val, Comment: comment})
 		comment = ""
 	}
@@ -810,7 +869,24 @@ func parseDNSRuleLines(body, prefix string) ([]model.DNSRule, string) {
 			continue
 		}
 		if strings.HasPrefix(t, "#") {
-			comment = strings.TrimSpace(strings.TrimPrefix(t, "#"))
+			commentText := strings.TrimSpace(strings.TrimPrefix(t, "#"))
+			if strings.HasPrefix(commentText, "[Disabled]") {
+				disabledExpr := strings.TrimSpace(strings.TrimPrefix(commentText, "[Disabled]"))
+				if !isAutoNodeDomainComment(comment) {
+					if parts := strings.SplitN(disabledExpr, "->", 2); len(parts) == 2 {
+						out = append(out, model.DNSRule{
+							ID:      fmt.Sprintf("dns-%s-%d", prefix, idx+1),
+							Enabled: false,
+							Expr:    strings.TrimSpace(parts[0]),
+							Target:  strings.TrimSpace(parts[1]),
+							Comment: comment,
+						})
+						comment = ""
+						continue
+					}
+				}
+			}
+			comment = commentText
 			continue
 		}
 		t = stripInlineComment(t)

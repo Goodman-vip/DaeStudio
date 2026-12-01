@@ -1,8 +1,10 @@
 package daemon
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -50,5 +52,23 @@ func TestFullPanelHistoryKeepsLatestCoreLog(t *testing.T) {
 	got := mergeRuntimeLogs([]LogEntry{{Source: "core", Message: "new dae event"}}, panel)
 	if len(got) != 300 || got[0].Message != "new dae event" || got[len(got)-1].Message != "latest panel event" {
 		t.Fatal("full panel history displaced recent events")
+	}
+}
+
+func TestTailKeepsLastThreeHundredLongRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dae.log")
+	var lines strings.Builder
+	for i := 0; i < 305; i++ {
+		fmt.Fprintf(&lines, "[2026-12-01 06:41:00] INFO %03d %s\n", i, strings.Repeat("x", 512))
+	}
+	if err := os.WriteFile(path, []byte(lines.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+	logs := readDaeLogFile(path, 300, 0)
+	if len(logs) != 300 || !strings.HasPrefix(logs[0].Message, "005 ") || !strings.HasPrefix(logs[299].Message, "304 ") {
+		t.Fatalf("unexpected tail of %d entries", len(logs))
+	}
+	if logs[0].Time != "2026-12-01 06:41:00" || logs[0].Level != "info" {
+		t.Fatal(logs[0])
 	}
 }

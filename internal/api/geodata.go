@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -67,7 +68,7 @@ func (s *Server) handleGeoDataUpdate(w http.ResponseWriter, r *http.Request) {
 		target = "all"
 	}
 
-	msg, status, rev, err := s.executeGeoDataUpdate(r.Context(), target)
+	msg, status, rev, err := s.executeGeoDataUpdate(r.Context(), target, false)
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 			"ok":            false,
@@ -85,7 +86,7 @@ func (s *Server) handleGeoDataUpdate(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) executeGeoDataUpdate(ctx context.Context, target string) (string, daemon.GeoDataStatus, string, error) {
+func (s *Server) executeGeoDataUpdate(ctx context.Context, target string, preserveRevision bool) (string, daemon.GeoDataStatus, string, error) {
 	s.mu.RLock()
 	cfg := s.state.GeoData
 	s.mu.RUnlock()
@@ -119,7 +120,13 @@ func (s *Server) executeGeoDataUpdate(ctx context.Context, target string) (strin
 	}
 	prev := s.state.GeoData
 	s.state.GeoData = cur
-	if pErr := s.persistStateUnlocked(); pErr != nil {
+	var pErr error
+	if preserveRevision {
+		pErr = s.persistStatePreserveRevisionUnlocked()
+	} else {
+		pErr = s.persistStateUnlocked()
+	}
+	if pErr != nil {
 		s.state.GeoData = prev
 	}
 	rev := s.state.Revision
@@ -134,6 +141,9 @@ func (s *Server) runGeoDataScheduler() {
 	defer ticker.Stop()
 	var lastFiredSlot string
 	for now := range ticker.C {
+		if _, e := os.Stat("/etc/dae/.skip-core-bootstrap"); e == nil {
+			continue
+		}
 		s.mu.RLock()
 		cfg := s.state.GeoData
 		s.mu.RUnlock()
@@ -142,9 +152,11 @@ func (s *Server) runGeoDataScheduler() {
 		if !due {
 			continue
 		}
-		lastFiredSlot = slotKey
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-		_, _, _, _ = s.executeGeoDataUpdate(ctx, "all")
+		_, _, _, err := s.executeGeoDataUpdate(ctx, "all", true)
 		cancel()
+		if err == nil {
+			lastFiredSlot = slotKey
+		}
 	}
 }

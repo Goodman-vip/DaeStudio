@@ -81,7 +81,6 @@ func (s *Server) handleResetDefaults(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "保存恢复备份失败: " + err.Error()})
 		return
 	}
-	pruneResetBackups(dataDir, 3)
 
 	next := resetDefaults(previous)
 	snapshotState := previous.Clone()
@@ -97,5 +96,7 @@ func (s *Server) handleResetDefaults(w http.ResponseWriter, r *http.Request) {
 	if len(next.Snapshots) > 20 {
 		next.Snapshots = next.Snapshots[:20]
 	}
-	s.saveCandidate(w, next, s.mgr.Stats().Running, false)
+	if s.saveCandidate(w, next, s.mgr.Stats().Running, false) {
+		pruneResetBackups(dataDir, 3)
+	}
 }

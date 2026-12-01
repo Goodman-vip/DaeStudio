@@ -1,0 +1,12 @@
+{
+  "deploy/openwrt/daed-next.init": "/etc/init.d/daed-next",
+  "deploy/openwrt/daestudio.init": "/etc/init.d/daestudio",
+  "deploy/openwrt/daestudio.config": "/etc/config/daestudio",
+  "deploy/openwrt/luci.daestudio": "/usr/libexec/rpcd/luci.daestudio",
+  "deploy/openwrt/luci/menu.json": "/usr/share/luci/menu.d/luci-app-daestudio.json",
+  "deploy/openwrt/luci/acl.json": "/usr/share/rpcd/acl.d/luci-app-daed-next.json",
+  "deploy/openwrt/luci/view.js": "/www/luci-static/resources/view/daed-next/main-4bbf7676.js",
+  "htdocs/luci-static/resources/daestudio/clash_converter.js": "/www/luci-static/resources/daestudio/clash_converter.js",
+  "htdocs/luci-static/resources/daestudio/yaml.mjs": "/www/luci-static/resources/daestudio/yaml.mjs",
+  "htdocs/luci-static/resources/daestudio/YAML-LICENSE": "/www/luci-static/resources/daestudio/YAML-LICENSE"
+}

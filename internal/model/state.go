@@ -4,6 +4,8 @@ import "time"
 
 // AppState represents the complete persisted configuration & runtime metadata of daed-next.
 type AppState struct {
+	IPv6Proxy          bool           `json:"ipv6Proxy"`
+	IPv6Mode           string         `json:"ipv6Mode,omitempty"`
 	DirectWithoutNodes bool           `json:"directWithoutNodes,omitempty"`
 	Version            string         `json:"version"`
 	Revision           string         `json:"revision"`
@@ -256,7 +258,7 @@ func DefaultState() AppState {
 			LogLevel:                  "info",
 			TproxyPort:                12345,
 			TproxyPortProtect:         true,
-			SoMarkFromDae:             0,
+			SoMarkFromDae:             256,
 			AllowInsecure:             false,
 			AutoConfigKernelParameter: true,
 			CheckInterval:             "300s",

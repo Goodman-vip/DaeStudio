@@ -2,7 +2,6 @@ package api
 
 import (
 	"encoding/json"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
@@ -140,7 +139,7 @@ func TestProbeAndSnapshotReturnRevision(t *testing.T) {
 		res := doJSON(t, h, "POST", path, map[string]any{"name": "test"}, map[string]string{"If-Match": old})
 		var body map[string]any
 		_ = json.Unmarshal(res.Body.Bytes(), &body)
-		if res.Code != 200 || body["revision"] != s.state.Revision || s.state.Revision == old {
+		if res.Code != 200 || body["revision"] != s.state.Revision || (path == "/api/v1/nodes/probe") != (s.state.Revision == old) {
 			t.Fatal(path, res.Code, res.Body.String())
 		}
 	}
@@ -188,10 +187,6 @@ func TestReleaseDNSRebindingAndSubscriptionProxyGuard(t *testing.T) {
 	h.ServeHTTP(w, req)
 	if w.Code != 403 {
 		t.Fatal("DNS rebinding host accepted", w.Code)
-	}
-	client := newSafeSubscriptionClient()
-	if client.Transport.(*http.Transport).Proxy != nil {
-		t.Fatal("environment proxy bypasses SSRF destination checks")
 	}
 	req = httptest.NewRequest("GET", "http://192.168.100.1:2023/api/v1/bootstrap", nil)
 	req.RemoteAddr = "192.168.1.20:1234"

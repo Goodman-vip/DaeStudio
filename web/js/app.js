@@ -1,3 +1,6 @@
+import { showClashImport } from "./clash-import.js";
+import { bindCoreAdmin } from "./core-admin.js";
+import { renderNodeCards, expandNodeList } from "./node-cards.js";
 import {
   store,
   apiFetch,
@@ -8,6 +11,9 @@ import {
   regionLabel,
   latencyTagHTML,
   escapeHTML,
+  setStoredToken,
+  safeExternalURL,
+  copyTextSafe,
 } from "./store.js";
 import {
   REGION_OPTIONS,
@@ -33,41 +39,78 @@ const expandedOverviewGroups = new Set();
 // Lifecycle & Global Bindings
 // ============================================================================
 
+let savedSnapshot = null;
+let pendingApply = false;
+let failedSnapshot = null;
+let rawDraft = null;
+let lastServerPool = null;
+
+// Keep array order (routing priority), but ignore object insertion order.
+function configurationSnapshot(state) {
+  const { revision, updatedAt, snapshots, auth, geoData, updateRepo, ...config } = state;
+  config.ipv6Mode ||= "cn_direct_block_foreign_aaaa";
+  config.ipv6Proxy = Boolean(config.ipv6Proxy);
+  const select = (row, keys) => Object.fromEntries(keys.filter(key => key in row).map(key => [key, row[key]]));
+  config.nodes = (config.nodes || []).map(n => select(n, ["id","tag","name","uri","protocol","address","port","subId","subTag","region","enabled"]));
+  config.subscriptions = (config.subscriptions || []).map(s => select(s, ["id","tag","name","url","format","userAgent","enabled","autoUpdateHours","excludeKeywords","persistConverted"]));
+  config.groups = (config.groups || []).map(group => {
+    const filter = { ...group.filter };
+    for (const k of ["subIds","subTags","regions","manualNodeTags","includeKeywords","excludeKeywords"]) {
+      filter[k] ??= [];
+    }
+    return { ...group, filter, description: group.description || "",
+      pinnedNodeId: group.pinnedNodeId || "", pinnedNodeTag: group.pinnedNodeTag || "" };
+  });
+  return JSON.stringify(config, (_, value) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+      : value);
+}
+
+function saveBaseline(pending = false) {
+  savedSnapshot = configurationSnapshot(store.state);
+  rememberServerPool(store.state);
+  pendingApply = pending;
+  failedSnapshot = null;
+  rawDraft = null;
+  checkDirtyState();
+}
+
+function checkDirtyState() {
+  if (savedSnapshot !== null && store.state) {
+    const current = configurationSnapshot(store.state);
+    syncDirtyUI(rawDraft !== null || pendingApply || current !== savedSnapshot || current === failedSnapshot);
+  }
+}
+
 function syncDirtyUI(dirty) {
   store.dirty = Boolean(dirty);
+  if (dirty && document.getElementById("apply-status")?.dataset.phase === "success") setApplyStatus("");
   document.getElementById("unsaved-indicator")?.classList.toggle("hidden", !store.dirty);
   document.getElementById("btn-save-apply")?.classList.toggle("is-dirty", store.dirty);
   syncNavCounts();
 }
 
 async function initApp() {
-  applyTheme(store.theme);
   bindGlobalEvents();
   await loadBootstrap();
   checkConnectivitySilent();
   startTelemetryLoop();
 }
 
-function applyTheme(theme) {
-  store.theme = theme === "light" ? "light" : "dark";
-  document.documentElement.setAttribute("data-theme", store.theme);
-  localStorage.setItem("daed_next_theme", store.theme);
-  const btn = document.getElementById("btn-theme");
-  if (btn) btn.textContent = store.theme === "dark" ? "☀ 浅色" : "☾ 深色";
-}
-
 async function loadBootstrap() {
   try {
     const data = await apiFetch("/api/v1/bootstrap");
+    if (store.state && (store.dirty || store.applying)) return;
     store.state = normalizeState(data.state);
-    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.3";
+    store.panelVersion = data.panelVersion || store.panelVersion || "v2.0.4";
     store.updateRepo = data.updateRepo ?? store.state?.updateRepo ?? "";
     store.geoDataStatus = data.geoDataStatus || store.geoDataStatus;
     store.configDae = data.configDae || "";
     store.stats = data.stats || store.stats;
     store.doctor = data.doctor || null;
     store.logs = data.logs || [];
-    syncDirtyUI(Boolean(data.pendingApply));
+    saveBaseline(Boolean(data.pendingApply));
     chart.push(store.stats.uploadBps, store.stats.downloadBps);
 
     setText("side-panel-ver", store.panelVersion);
@@ -130,7 +173,7 @@ function startTelemetryLoop() {
         const installFinished = Boolean(store.stats?.coreInstalling) && !data.stats.coreInstalling;
         store.stats = data.stats;
         chart.push(data.stats.uploadBps, data.stats.downloadBps);
-        if ((coreChanged || installFinished) && !modalOpen) {
+        if ((coreChanged || installFinished) && !modalOpen && !store.dirty) {
           await loadBootstrap();
           if (coreChanged && store.stats?.coreInstalled) {
             toast("dae 内核、自启服务与分流数据库已全部自动安装就绪！", "success");
@@ -164,6 +207,34 @@ function startTelemetryLoop() {
   }, 2500);
 }
 
+function rememberServerPool(state) {
+  lastServerPool = structuredClone({ nodes: state.nodes, subscriptions: state.subscriptions });
+}
+
+// A node or subscription endpoint returns the whole pool, including unrelated rows.
+function mergePoolRows(before, local, remote) {
+  const original = new Map(before.map(row => [row.id, row]));
+  const drafts = new Map(local.map(row => [row.id, row]));
+  const merged = [];
+  for (const row of remote) {
+    const base = original.get(row.id);
+    const draft = drafts.get(row.id);
+    if (base && !draft) continue;
+    const next = { ...row };
+    if (base && draft) {
+      for (const field of Object.keys(draft)) {
+        if (draft[field] !== base[field] && row[field] === base[field]) next[field] = draft[field];
+      }
+    }
+    merged.push(next);
+    drafts.delete(row.id);
+  }
+  for (const row of drafts.values()) {
+    if (!original.has(row.id)) merged.push(row);
+  }
+  return merged;
+}
+
 function mergePoolFromServerState(serverState, nextConfigDae = "") {
   if (!serverState) return;
   const normalized = normalizeState(serverState);
@@ -171,17 +242,16 @@ function mergePoolFromServerState(serverState, nextConfigDae = "") {
     store.state = normalized;
     if (nextConfigDae) store.configDae = nextConfigDae;
   } else {
-    store.state.subscriptions = normalized.subscriptions;
-    store.state.nodes = normalized.nodes;
+    for (const key of ["nodes", "subscriptions"]) {
+      store.state[key] = mergePoolRows(lastServerPool[key], store.state[key], normalized[key]);
+    }
     store.state.revision = normalized.revision;
     store.state.updatedAt = normalized.updatedAt;
   }
+  rememberServerPool(normalized);
   reconcileGroupsWithActivePool();
 }
 
-function markDirty() {
-  syncDirtyUI(true);
-}
 
 function activeNodes(state = store.state) {
   const sources = new Map((state.subscriptions || []).filter((s) => s.enabled).map((s) => [s.id, s.tag]));
@@ -211,6 +281,9 @@ function syncApplyControls() {
 
 async function saveState(applyReload = true, candidate = store.state, outbound = "") {
   if (!candidate || store.applying) return false;
+  if (rawDraft !== null && candidate === store.state && applyReload) {
+    return applyRawConfig(rawDraft);
+  }
   store.applying = true;
   syncApplyControls();
   setApplyStatus(outbound ? "正在切换到「" + outbound + "」，等待 dae 确认…" : "正在校验并应用配置…", "pending");
@@ -224,7 +297,7 @@ async function saveState(applyReload = true, candidate = store.state, outbound =
     store.state = normalizeState(res.state || candidate);
     if (res.configDae) store.configDae = res.configDae;
     if (res.stats) store.stats = res.stats;
-    syncDirtyUI(false);
+    saveBaseline();
     const message = outbound ? "已切换到「" + outbound + "」" : applyReload ? "配置已应用" : "配置已保存";
     setApplyStatus(message, "success");
     toast(message, "success");
@@ -233,10 +306,50 @@ async function saveState(applyReload = true, candidate = store.state, outbound =
     if (applyReload) checkConnectivitySilent();
     return true;
   } catch (err) {
+    if (candidate === store.state) failedSnapshot = configurationSnapshot(candidate);
+    checkDirtyState();
     const message = (outbound ? "切换失败" : "应用失败") + "：" + err.message;
     setApplyStatus(message, "error");
     toast(message, "error");
     if (err.unauthorized) openLoginModal();
+    return false;
+  } finally {
+    store.applying = false;
+    syncApplyControls();
+  }
+}
+
+async function applyRawConfig(configDae) {
+  if (store.applying) return false;
+  if (configurationSnapshot(store.state) !== savedSnapshot &&
+      !window.confirm("应用 config.dae 源码将替换表单中的未保存修改。继续应用源码？")) return false;
+  store.applying = true;
+  syncApplyControls();
+  setApplyStatus("正在解析并热重载 config.dae…", "pending");
+  try {
+    const imp = await apiFetch("/api/v1/config/import", {
+      method: "POST",
+      timeoutMs: 145000,
+      body: JSON.stringify({ configDae, apply: true }),
+    });
+    if (!imp.ok) {
+      throw new Error(imp.error || "语法解析或内核校验未通过");
+    }
+    store.state = normalizeState(imp.state);
+    store.configDae = imp.configDae;
+    if (imp.stats) store.stats = imp.stats;
+    if (imp.logs) store.logs = imp.logs;
+    saveBaseline();
+    setApplyStatus("config.dae 已解析并热重载生效", "success");
+    toast("config.dae 已解析并热重载生效", "success");
+    syncHeader();
+    renderPage();
+    checkConnectivitySilent();
+    return true;
+  } catch (err) {
+    setApplyStatus("应用失败：" + err.message, "error");
+    toast("应用失败：" + err.message, "error");
+    checkDirtyState();
     return false;
   } finally {
     store.applying = false;
@@ -270,7 +383,7 @@ function reconcileGroupsWithActivePool() {
   for (const grp of store.state.groups || []) {
     if (grp.filter) {
       if (Array.isArray(grp.filter.subIds) && grp.filter.subIds.length) {
-        grp.filter.subIds = grp.filter.subIds.filter((id) => existingSubIds.has(id));
+        grp.filter.subIds = grp.filter.subIds.filter((id) => id === "__manual" || existingSubIds.has(id));
       }
       if (Array.isArray(grp.filter.subTags) && grp.filter.subTags.length) {
         grp.filter.subTags = grp.filter.subTags.filter((tag) => existingSubTags.has(tag));
@@ -374,6 +487,9 @@ function switchTab(tab) {
 }
 
 function bindGlobalEvents() {
+  for (const event of ["input", "change"]) {
+    document.addEventListener(event, checkDirtyState);
+  }
   document.getElementById("nav-list")?.addEventListener("click", (e) => {
     const btn = e.target.closest(".nav-btn");
     if (btn?.dataset.tab) switchTab(btn.dataset.tab);
@@ -388,10 +504,6 @@ function bindGlobalEvents() {
     document.getElementById("sidebar-backdrop")?.classList.add("hidden");
   });
 
-  document.getElementById("btn-theme")?.addEventListener("click", () => {
-    applyTheme(store.theme === "dark" ? "light" : "dark");
-  });
-
   document.getElementById("side-panel-ver")?.addEventListener("click", () => {
     store.systemSubTab = "logs";
     switchTab("system");
@@ -404,9 +516,10 @@ function bindGlobalEvents() {
   });
 
   window.addEventListener("keydown", (e) => {
+    const modalOpen = !document.getElementById("modal-overlay")?.classList.contains("hidden");
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
-      saveState(true);
+      if (!modalOpen) saveState(true);
     } else if (e.key === "Escape") {
       closeModal();
     }
@@ -520,11 +633,11 @@ function renderGroupRateHTML(traffic, isAuto) {
   const active = down > 0 || up > 0;
   const hasHistory = totDown > 0 || totUp > 0;
 
-  let subText = "暂无流量经过此出口";
+  let subText = "候选节点暂无流量";
   if (isAuto && active && traffic?.topNode) {
-    subText = `当前走 ${escapeHTML(traffic.topNode.name)} · 累计 ↓ ${formatBytes(totDown)}`;
+    subText = `活跃节点 ${escapeHTML(traffic.topNode.name)} · 候选节点累计 ↓ ${formatBytes(totDown)}`;
   } else if (hasHistory || conns > 0) {
-    subText = `累计 ↓ ${formatBytes(totDown)} · ↑ ${formatBytes(totUp)}${conns > 0 ? ` · ${conns} 连接` : ""}`;
+    subText = `候选节点累计 ↓ ${formatBytes(totDown)} · ↑ ${formatBytes(totUp)}${conns > 0 ? ` · ${conns} 连接` : ""}`;
   }
 
   return `
@@ -626,8 +739,8 @@ function renderOverview(root) {
         const candidates = pinned && !matched.some((n) => n.id === pinned.id) ? [pinned, ...matched] : matched;
         const isAuto = grp.policy !== "fixed";
         const bestAuto = [...candidates]
-          .filter((n) => n.latencyMs > 0)
-          .sort((a, b) => a.latencyMs - b.latencyMs)[0];
+          .filter((n) => measurement(n)?.alive)
+          .sort((a, b) => measurement(a).latencyMs - measurement(b).latencyMs)[0];
         const grpTraffic = computeGroupTraffic(grp, gIdx, candidates, pinned, isAuto, enabledNodes);
         const epMap = store.stats?.endpointTraffic || {};
 
@@ -646,7 +759,7 @@ function renderOverview(root) {
               <div class="outbound-controls">
                 <label class="source-control">订阅源
                   <select class="select select-sm" aria-label="订阅源" data-grp-source="${gIdx}">
-                    <option value="">选择订阅源…</option>
+                    <option value="">全部订阅源</option>
                     ${usableSubs.map((sub) => `<option value="${escapeHTML(sub.id)}" ${grp.filter?.subIds?.[0] === sub.id ? "selected" : ""}>${escapeHTML(sub.name || sub.tag)}</option>`).join("")}
                   </select>
                 </label>
@@ -673,13 +786,13 @@ function renderOverview(root) {
                         return `
                           <button type="button" class="selector-item ${selected ? "selected" : ""}" data-pick-grp="${gIdx}" data-pick-id="${escapeHTML(n.id)}" data-search-text="${escapeHTML(searchMeta.toLowerCase())}" aria-pressed="${selected}">
                             <div style="min-width:0;">
-                              <div class="selector-item-title">${escapeHTML(n.name)}</div>
+                              <div class="selector-item-title" title="${escapeHTML(n.name)}">${escapeHTML(n.name)}</div>
                               <div class="selector-item-sub mono">
                                 <span>${escapeHTML((n.protocol || "").toUpperCase())} · ${regionLabel(n.region)}</span>
                                 <span class="node-live-rate ${nActive ? "" : "hidden"}" data-node-rate="${escapeHTML(n.id)}">${nActive ? ` · ↓ ${formatSpeed(nStat.downloadBps)}` : ""}</span>
                               </div>
                             </div>
-                            ${latencyTagHTML(n.latencyMs)}
+                            ${probeBadge(n)}
                           </button>
                         `;
                       })
@@ -710,7 +823,7 @@ function renderOverview(root) {
           <span>dae 内核引擎</span>
           <span class="tag ${coreMissing ? "tag-warn" : s.running ? "tag-ok" : "tag-err"}">${coreMissing ? "未安装内核" : s.running ? "运行中" : "未运行"}</span>
         </div>
-        <div class="metric-val mono" id="ov-uptime">${coreMissing ? "待安装" : s.running ? formatUptime(s.uptimeSeconds) : "已停止"}</div>
+        <div class="metric-val mono" id="ov-uptime">${coreMissing ? "待安装" : s.running ? "已运行 " + formatUptime(s.uptimeSeconds) : "已停止"}</div>
         <div class="metric-meta mono" id="ov-proc-meta">
           <span class="meta-chip">PID <strong>${s.pid || "-"}</strong></span>
           <span class="meta-chip">内存 <strong>${s.memoryMb} MB</strong></span>
@@ -727,6 +840,7 @@ function renderOverview(root) {
         <div class="metric-meta">
           <span class="meta-chip">LAN <strong class="mono">${escapeHTML((st.global.lanInterfaces || []).join(",") || "无")}</strong></span>
           <span class="meta-chip">WAN <strong class="mono">${escapeHTML(st.global.wanInterface || "auto")}</strong></span>
+          <span class="meta-chip">IPv6 <strong>${st.ipv6Proxy ? "代理" : "直连"}</strong></span>
           <span class="meta-chip">兜底 <strong class="mono">${escapeHTML(st.routing.fallback)}</strong></span>
         </div>
       </div>
@@ -798,12 +912,11 @@ function renderOverview(root) {
   root.querySelectorAll("[data-grp-source]").forEach((select) => {
     select.addEventListener("change", async () => {
       const sub = usableSubs.find((item) => item.id === select.value);
-      if (!sub) return;
-      await switchGroup(Number(select.dataset.grpSource), sub.name || sub.tag, (group) => {
+      await switchGroup(Number(select.dataset.grpSource), sub ? (sub.name || sub.tag) : "全部订阅源", (group) => {
         group.mode = "smart";
         group.filter = {
           ...(group.filter || {}),
-          subIds: [sub.id],
+          subIds: sub ? [sub.id] : [],
           subTags: [],
           manualNodeTags: [],
         };
@@ -899,7 +1012,7 @@ function updateOverviewLiveMetrics() {
   setText("ov-down-bps", `↓ ${formatSpeed(s.downloadBps)}`);
   setText("ov-up-bps", `↑ ${formatSpeed(s.uploadBps)}`);
   setText("ov-total-bytes", `总计 ↓ ${formatBytes(s.totalDownload)} · ↑ ${formatBytes(s.totalUpload)}`);
-  setText("ov-uptime", coreMissing ? "待安装" : s.running ? formatUptime(s.uptimeSeconds) : "已停止");
+  setText("ov-uptime", coreMissing ? "待安装" : s.running ? "已运行 " + formatUptime(s.uptimeSeconds) : "已停止");
   const meta = document.getElementById("ov-proc-meta");
   if (meta) {
     meta.innerHTML = `<span class="meta-chip">PID <strong>${s.pid || "-"}</strong></span><span class="meta-chip">内存 <strong>${s.memoryMb} MB</strong></span><span class="meta-chip">连接 <strong>${s.activeConns}</strong></span>`;
@@ -942,20 +1055,33 @@ function updateOverviewLiveMetrics() {
 // 2. Proxies & Subscriptions (Clean Unified Table View)
 // ============================================================================
 
+const measurements = new Map();
+function measurement(node) {
+  const item = measurements.get(node.id);
+  return item?.uri === node.uri ? item : null;
+}
+function probeBadge(node) {
+  const r = measurement(node);
+  if (!r) return latencyTagHTML(-1);
+  const method = {http:"代理 HTTP",tls:"入口 TLS",tcp:"入口 TCP",quic:"入口 QUIC",udp:"入口 UDP"}[r.method] || "探测";
+  const label = r.status === "suspect" ? "异常/疑似拦截" : r.status === "unsupported" ? "不支持" :
+    r.alive ? (r.latencyMs === 0 ? "<1 ms" : r.latencyMs+" ms") : "失败";
+  return `<span class="tag mono ${r.alive ? "tag-ok" : "tag-err"}" title="${escapeHTML(r.error || method)}">${method} · ${escapeHTML(label)}</span>`;
+}
+
 async function probeNodes(nodeIds = []) {
   if (store.probing) return;
   store.probing = true;
   renderPage();
   try {
+    const targets = store.state.nodes.filter(n => !nodeIds.length || nodeIds.includes(n.id));
+    const uris = new Map(targets.map(n => [n.id,n.uri]));
     const res = await apiFetch("/api/v1/nodes/probe", {
-      method: "POST",
-      body: JSON.stringify({ nodeIds, timeoutMs: 2500 }),
+      method: "POST", timeoutMs: 5000 + Math.ceil(targets.length / 4) * 10000,
+      body: JSON.stringify({ nodeIds, timeoutMs: 4000 }),
     });
-    if (res.nodes) {
-      store.state.nodes = res.nodes;
-      const okCount = (res.results || []).filter((r) => r.alive).length;
-      toast(`测速完成：${okCount} / ${(res.results || []).length} 个节点响应正常`, "success");
-    }
+    for (const r of res.results) measurements.set(r.id, {...r, uri: uris.get(r.id)});
+    toast(`测速完成：${res.results.filter(r => r.alive).length} / ${res.results.length} 个节点响应正常`, "success");
   } catch (err) {
     toast("测速失败: " + err.message, "error");
   } finally {
@@ -982,8 +1108,8 @@ function renderProxiesAndSubs(root) {
     })
     .sort((a, b) => {
       if (nf.sortBy === "name") return (a.name || "").localeCompare(b.name || "");
-      const la = a.latencyMs > 0 ? a.latencyMs : a.latencyMs === -1 ? 99998 : 99999;
-      const lb = b.latencyMs > 0 ? b.latencyMs : b.latencyMs === -1 ? 99998 : 99999;
+      const la = measurement(a)?.alive ? measurement(a).latencyMs : Infinity;
+      const lb = measurement(b)?.alive ? measurement(b).latencyMs : Infinity;
       return la - lb;
     });
 
@@ -991,9 +1117,10 @@ function renderProxiesAndSubs(root) {
     <div class="section-top">
       <div>
         <h1 class="section-title">节点与订阅</h1>
-        <p class="section-sub">支持多格式远程订阅自动转换（Clash / Sing-box / Base64 / V2Ray / Shadowrocket）与手动单节点管理</p>
+        <p class="section-sub">优先测量经节点的 HTTP 请求；入口 TLS / TCP 仅反映到节点服务器的握手耗时。</p>
       </div>
       <div class="toolbar">
+        <button class="btn btn-sm" id="px-clash-import">导入 OpenClash YAML</button>
         <button class="btn btn-sm" id="px-btn-add-sub">添加订阅源</button>
         <button class="btn btn-sm" id="px-btn-add-node">添加 / 批量导入节点</button>
         <button class="btn btn-sm btn-primary" id="px-btn-probe-all" ${store.probing ? "disabled" : ""}>
@@ -1040,6 +1167,7 @@ function renderProxiesAndSubs(root) {
                           </td>
                           <td>
                             <div style="font-weight:500;">${escapeHTML(s.name || s.tag)}</div>
+                              ${s.lastError ? `<div class="text-danger" role="status">上次更新失败：${escapeHTML(s.lastError)}</div>` : ""}
                             <div class="text-muted mono" style="font-size: 14px;max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHTML(s.url ? "远程订阅" : "离线导入")}</div>
                           </td>
                           <td><span class="tag mono">${escapeHTML((s.format || "auto").toUpperCase())}</span></td>
@@ -1080,67 +1208,23 @@ function renderProxiesAndSubs(root) {
             <option value="OTHER" ${nf.region === "OTHER" ? "selected" : ""}>其他地区</option>
           </select>
           <select id="nd-proto" class="select select-sm" style="width:120px;">
-            ${protocols.map((p) => `<option value="${p}" ${nf.protocol === p ? "selected" : ""}>${p === "ALL" ? "全部协议" : p.toUpperCase()}</option>`).join("")}
+            ${protocols.map((p) => `<option value="${escapeHTML(p)}" ${nf.protocol === p ? "selected" : ""}>${p === "ALL" ? "全部协议" : escapeHTML(p.toUpperCase())}</option>`).join("")}
           </select>
         </div>
+        <div class="toolbar nd-tools"><button type="button" id="nd-more" class="btn btn-sm" aria-controls="nd-grid" hidden></button>
+        <button type="button" id="nd-collapse" class="btn btn-sm" aria-controls="nd-grid"></button>
         <select id="nd-sort" class="select select-sm" style="width:140px;">
           <option value="latency" ${nf.sortBy === "latency" ? "selected" : ""}>按延迟升序</option>
           <option value="name" ${nf.sortBy === "name" ? "selected" : ""}>按名称排序</option>
-        </select>
+        </select></div>
       </div>
 
-      ${
-        filtered.length === 0
-          ? `<div class="empty-box">未找到匹配的节点</div>`
-          : `<div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th style="width:60px;">启用</th>
-                    <th>节点名称</th>
-                    <th>来源</th>
-                    <th>协议</th>
-                    <th>服务器地址</th>
-                    <th>延迟</th>
-                    <th style="text-align:right;">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${filtered
-                    .map(
-                      (n) => `
-                      <tr class="${n.enabled !== false ? "" : "row-disabled"}">
-                        <td>
-                          <label class="toggle">
-                            <input type="checkbox" data-nd-tog="${escapeHTML(n.id)}" ${n.enabled !== false ? "checked" : ""}/>
-                            <span class="toggle-slider"></span>
-                          </label>
-                        </td>
-                        <td>
-                          <div style="font-weight:600;">${escapeHTML(n.name)}</div>
-                          <div class="text-muted mono" style="font-size: 12.5px;">tag: ${escapeHTML(n.tag)}</div>
-                        </td>
-                        <td><span class="tag">${escapeHTML(n.subTag || "手动添加")}</span></td>
-                        <td><span class="tag tag-primary proto-${escapeHTML((n.protocol || "").toLowerCase())} mono">${escapeHTML((n.protocol || "").toUpperCase())}</span></td>
-                        <td class="mono text-sec" style="font-size: 13.5px;">${escapeHTML(n.address)}:${n.port}</td>
-                        <td>${latencyTagHTML(n.latencyMs)}</td>
-                        <td style="text-align:right;white-space:nowrap;">
-                          <button class="btn btn-sm btn-subtle" data-nd-probe="${escapeHTML(n.id)}">测速</button>
-                          <button class="btn btn-sm btn-subtle" data-nd-edit="${escapeHTML(n.id)}">编辑</button>
-                          <button class="btn btn-sm btn-subtle" data-nd-copy="${escapeHTML(n.id)}">复制</button>
-                          <button class="btn btn-sm btn-danger-text" data-nd-del="${escapeHTML(n.id)}">删除</button>
-                        </td>
-                      </tr>
-                    `
-                    )
-                    .join("")}
-                </tbody>
-              </table>
-            </div>`
-      }
+      <div id="nd-grid"></div>
     </div>
   `;
 
+  renderNodeCards(root, filtered, probeBadge);
+  root.querySelector("#px-clash-import").onclick = () => openClashImporter();
   root.querySelector("#px-btn-add-sub")?.addEventListener("click", () => openSubModal(null));
   root.querySelector("#px-btn-add-node")?.addEventListener("click", () => openNodeModal(null));
   root.querySelector("#px-btn-probe-all")?.addEventListener("click", () => probeNodes());
@@ -1150,7 +1234,7 @@ function renderProxiesAndSubs(root) {
     chk.addEventListener("change", () => {
       subs[Number(chk.dataset.subTog)].enabled = chk.checked;
       reconcileGroupsWithActivePool();
-      markDirty();
+      checkDirtyState();
       renderProxiesAndSubs(root);
     });
   });
@@ -1163,11 +1247,11 @@ function renderProxiesAndSubs(root) {
       btn.disabled = true;
       btn.textContent = "更新中";
       try {
-        const res = await apiFetch("/api/v1/subscriptions/parse", { timeoutMs: 25000, method: "POST", body: JSON.stringify(sub) });
+        const res = await apiFetch("/api/v1/subscriptions/parse", { timeoutMs: 25000, method: "POST", body: JSON.stringify({ ...sub, rawContent: "" }) });
         if (!res.ok) toast(res.error || "更新失败", "error");
         else {
           mergePoolFromServerState(res.state, res.configDae);
-          markDirty();
+          checkDirtyState();
           toast(`已同步 ${res.addedCount} 个节点`, "success");
           renderProxiesAndSubs(root);
         }
@@ -1184,24 +1268,40 @@ function renderProxiesAndSubs(root) {
       const removed = subs.splice(Number(btn.dataset.subDel), 1)[0];
       if (removed) store.state.nodes = store.state.nodes.filter((n) => n.subId !== removed.id);
       reconcileGroupsWithActivePool();
-      markDirty();
+      checkDirtyState();
       renderProxiesAndSubs(root);
     });
   });
 
   // Filter events
-  root.querySelector("#nd-search")?.addEventListener("input", (e) => {
-    nf.keyword = e.target.value;
-    renderProxiesAndSubs(root);
-    const inp = root.querySelector("#nd-search");
-    inp?.focus();
-    inp?.setSelectionRange(inp.value.length, inp.value.length);
-  });
+  const searchEl = root.querySelector("#nd-search");
+  if (searchEl) {
+    let composing = false;
+    const applySearch = (val) => {
+      expandNodeList();
+      nf.keyword = val;
+      renderProxiesAndSubs(root);
+      const inp = root.querySelector("#nd-search");
+      inp?.focus();
+      inp?.setSelectionRange(inp.value.length, inp.value.length);
+    };
+    searchEl.addEventListener("compositionstart", () => { composing = true; });
+    searchEl.addEventListener("compositionend", (e) => {
+      composing = false;
+      applySearch(e.target.value);
+    });
+    searchEl.addEventListener("input", (e) => {
+      if (composing || e.isComposing) return;
+      applySearch(e.target.value);
+    });
+  }
   root.querySelector("#nd-region")?.addEventListener("change", (e) => {
+    expandNodeList();
     nf.region = e.target.value;
     renderProxiesAndSubs(root);
   });
   root.querySelector("#nd-proto")?.addEventListener("change", (e) => {
+    expandNodeList();
     nf.protocol = e.target.value;
     renderProxiesAndSubs(root);
   });
@@ -1217,7 +1317,7 @@ function renderProxiesAndSubs(root) {
       if (n) {
         n.enabled = chk.checked;
         reconcileGroupsWithActivePool();
-        markDirty();
+        checkDirtyState();
         renderProxiesAndSubs(root);
       }
     });
@@ -1230,11 +1330,11 @@ function renderProxiesAndSubs(root) {
     if (n) btn.addEventListener("click", () => openNodeModal(n));
   });
   root.querySelectorAll("[data-nd-copy]").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const n = store.state.nodes.find((x) => x.id === btn.dataset.ndCopy);
       if (n?.uri) {
-        navigator.clipboard?.writeText(n.uri);
-        toast("节点链接已复制", "success");
+        const ok = await copyTextSafe(n.uri);
+        toast(ok ? "节点链接已复制" : "复制失败，请手动复制", ok ? "success" : "error");
       }
     });
   });
@@ -1242,17 +1342,20 @@ function renderProxiesAndSubs(root) {
     btn.addEventListener("click", () => {
       store.state.nodes = store.state.nodes.filter((x) => x.id !== btn.dataset.ndDel);
       reconcileGroupsWithActivePool();
-      markDirty();
+      checkDirtyState();
       renderProxiesAndSubs(root);
     });
   });
 }
 
 function openSubModal(existing) {
+  const used = new Set(store.state.subscriptions.map(item => item.tag));
+  let defaultTag = "sub_main";
+  for (let i = 2; used.has(defaultTag); i++) defaultTag = "sub_" + i;
   const s = existing || {
     id: "",
     name: "",
-    tag: "sub_main",
+    tag: defaultTag,
     url: "",
     userAgent: "clash.meta",
     autoUpdateHours: 6,
@@ -1311,7 +1414,7 @@ function openSubModal(existing) {
           const payload = {
             id: s.id,
             name: box.querySelector("#m-sub-name").value.trim() || "订阅源",
-            tag: box.querySelector("#m-sub-tag").value.trim() || "sub_main",
+            tag: box.querySelector("#m-sub-tag").value.trim(),
             url: box.querySelector("#m-sub-url").value.trim(),
             userAgent: box.querySelector("#m-sub-ua").value,
             autoUpdateHours: Number(box.querySelector("#m-sub-hrs").value) || 0,
@@ -1319,9 +1422,18 @@ function openSubModal(existing) {
             rawContent: box.querySelector("#m-sub-raw").value.trim(),
             persistConverted: s.persistConverted,
           };
-          if (existing && !payload.rawContent && payload.url === existing.url) {
+          if (!/^[A-Za-z0-9_]+$/.test(payload.tag) || store.state.subscriptions.some(item => item.id !== s.id && item.tag === payload.tag)) { toast("订阅标识须唯一，且只能包含英文、数字与下划线", "error"); return; }
+          if (/^https?:\/\/\S+$/i.test(payload.rawContent)) {
+            const u = new URL(payload.rawContent);
+            if (u.pathname !== "/" || u.search || (!u.username && !/:\d+(?:[/?#]|$)/.test(payload.rawContent.slice(payload.rawContent.indexOf("://")+3)))) {
+              toast("请填入上方的远程订阅链接 URL 框", "error");
+              box.querySelector("#m-sub-url").focus();
+              return;
+            }
+          }
+          if (existing && !payload.rawContent && !payload.url && !existing.url) {
             Object.assign(existing, payload);
-            markDirty();
+            checkDirtyState();
             closeModal();
             renderPage();
             return;
@@ -1332,16 +1444,32 @@ function openSubModal(existing) {
             return;
           }
           mergePoolFromServerState(res.state, res.configDae);
-          markDirty();
+          checkDirtyState();
           closeModal();
           toast(`成功解析 ${res.addedCount} 个节点`, "success");
           renderPage();
+        } catch (err) {
+          toast(err.message || "订阅更新失败", "error");
         } finally {
           okBtn.disabled = false;
           okBtn.textContent = "保存并解析";
         }
       });
     },
+  });
+}
+
+function openClashImporter(initialTab = "router") {
+  showClashImport({
+    openModal, closeModal, apiFetch, initialTab,
+    commit(applyImport) {
+      const draft = structuredClone(store.state);
+      applyImport(draft);
+      store.state = draft;
+      checkDirtyState();
+      renderPage();
+      toast("已导入草稿，点击「保存并应用」生效", "success");
+    }
   });
 }
 
@@ -1386,7 +1514,7 @@ function openNodeModal(existing) {
               return;
             }
             mergePoolFromServerState(res.state, res.configDae);
-            markDirty();
+            checkDirtyState();
             closeModal();
             renderPage();
           } catch (err) {
@@ -1403,6 +1531,7 @@ function openNodeModal(existing) {
   openModal({
     title: "添加或批量导入节点",
     bodyHTML: `
+      <button type="button" class="btn btn-sm" id="m-clash-yaml">从 OpenClash YAML 文件导入</button>
       <div class="field full">
         <label class="field-label">粘贴单条或多条节点链接（支持 vless://, hysteria2://, trojan://, vmess://, ss://, tuic:// 或 Shadowrocket / Base64）</label>
         <textarea id="m-batch-uri" class="textarea mono" rows="7" placeholder="vless://uuid@[ipv6]:443?security=reality&flow=xtls-rprx-vision&sni=...#NodeName"></textarea>
@@ -1410,6 +1539,7 @@ function openNodeModal(existing) {
     `,
     footerHTML: `<button class="btn" id="m-c">取消</button><button class="btn btn-primary" id="m-s">解析导入</button>`,
     onMount(box) {
+      box.querySelector("#m-clash-yaml").onclick = () => openClashImporter("upload");
       box.querySelector("#m-c")?.addEventListener("click", closeModal);
       const saveBtn = box.querySelector("#m-s");
       saveBtn?.addEventListener("click", async () => {
@@ -1423,7 +1553,7 @@ function openNodeModal(existing) {
             return;
           }
           mergePoolFromServerState(res.state, res.configDae);
-          markDirty();
+          checkDirtyState();
           closeModal();
           toast(`已添加 ${res.addedCount} 个节点，请点击右上角「保存并应用」生效`, "success");
           renderPage();
@@ -1515,6 +1645,9 @@ function renderGroups(root) {
             </div>`
               : `
             <div class="field full">
+              <label class="field-label">限定订阅源（留空包含全部启用来源）</label>
+              <div class="chips">${[...store.state.subscriptions.filter(s=>s.enabled).map(s=>[s.id,s.name || s.tag]),["__manual","手动节点"]].map(([id,name])=>`<button type="button" data-g-source="${escapeHTML(id)}" class="chip-btn ${g.filter?.subIds?.includes(id) ? "active" : ""}">${escapeHTML(name)}</button>`).join("")}</div>
+            </div><div class="field full">
               <label class="field-label">限定地区 (不选默认包含全部地区)</label>
               <div class="chips">
                 ${REGION_OPTIONS.map((r) => {
@@ -1536,15 +1669,15 @@ function renderGroups(root) {
             </div>
 
             <div class="field full">
-              <label class="field-label">手动指定包含的节点 (点击多选)</label>
-              <div class="chips">
+              <details open><summary>手动指定包含的节点 · 展开 / 收起</summary>
+              <div class="chips manual-chips">
                 ${store.state.nodes
                   .map((n) => {
                     const on = (g.filter?.manualNodeTags || []).includes(n.tag);
                     return `<button type="button" class="chip-btn ${on ? "active" : ""}" data-g-man="${escapeHTML(n.tag)}">${escapeHTML(n.name)}</button>`;
                   })
                   .join("") || `<span class="field-hint">暂无节点</span>`}
-              </div>
+              </div></details>
             </div>`
           }
 
@@ -1576,7 +1709,7 @@ function renderGroups(root) {
       filter: { subTags: [], regions: [], includeKeywords: [], excludeKeywords: [], manualNodeTags: [] },
     });
     store.selectedGroupIdx = groups.length - 1;
-    markDirty();
+    checkDirtyState();
     renderGroups(root);
   });
 
@@ -1586,11 +1719,11 @@ function renderGroups(root) {
   root.querySelector("#g-del")?.addEventListener("click", () => {
     openDeleteGroupModal(store.selectedGroupIdx, root);
   });
-  root.querySelector("#g-mode-smart")?.addEventListener("click", () => { g.mode = "smart"; markDirty(); renderGroups(root); });
+  root.querySelector("#g-mode-smart")?.addEventListener("click", () => { g.mode = "smart"; checkDirtyState(); renderGroups(root); });
   root.querySelector("#g-mode-raw")?.addEventListener("click", () => {
     if (!g.rawFilterDsl) g.rawFilterDsl = buildGroupFilterPreview(g, pool, store.state.subscriptions);
     g.mode = "raw";
-    markDirty();
+    checkDirtyState();
     renderGroups(root);
   });
   root.querySelector("#g-name")?.addEventListener("change", (e) => {
@@ -1612,34 +1745,45 @@ function renderGroups(root) {
     const prevName = g.name;
     g.name = nextName;
     reassignGroupReferences(store.state, prevName, nextName);
-    markDirty();
+    checkDirtyState();
     renderGroups(root);
   });
   root.querySelector("#g-pol")?.addEventListener("change", (e) => {
     g.policy = e.target.value;
     if (g.policy !== "fixed") clearPin(g);
-    markDirty();
+    checkDirtyState();
     renderGroups(root);
   });
-  root.querySelector("#g-desc")?.addEventListener("change", (e) => { g.description = e.target.value; markDirty(); });
-  root.querySelector("#g-raw")?.addEventListener("input", (e) => { g.rawFilterDsl = e.target.value; markDirty(); });
+  root.querySelector("#g-desc")?.addEventListener("input", (e) => { g.description = e.target.value; checkDirtyState(); });
+  root.querySelector("#g-raw")?.addEventListener("input", (e) => { g.rawFilterDsl = e.target.value; checkDirtyState(); });
 
+  root.querySelectorAll("[data-g-source]").forEach(b => b.onclick = () => {
+    g.filter.subIds = toggleItem(g.filter.subIds || [], b.dataset.gSource);
+    g.filter.subTags = [];
+    checkDirtyState(); renderGroups(root);
+  });
   root.querySelectorAll("[data-g-reg]").forEach((b) => {
     b.addEventListener("click", () => {
       g.filter.regions = toggleItem(g.filter.regions || [], b.dataset.gReg);
-      markDirty();
+      checkDirtyState();
       renderGroups(root);
     });
   });
   root.querySelectorAll("[data-g-man]").forEach((b) => {
     b.addEventListener("click", () => {
       g.filter.manualNodeTags = toggleItem(g.filter.manualNodeTags || [], b.dataset.gMan);
-      markDirty();
+      checkDirtyState();
       renderGroups(root);
     });
   });
-  root.querySelector("#g-inc")?.addEventListener("change", (e) => { g.filter.includeKeywords = splitCSV(e.target.value); markDirty(); renderGroups(root); });
-  root.querySelector("#g-exc")?.addEventListener("change", (e) => { g.filter.excludeKeywords = splitCSV(e.target.value); markDirty(); renderGroups(root); });
+  for (const [selector, key] of [["#g-inc", "includeKeywords"], ["#g-exc", "excludeKeywords"]]) {
+    const input = root.querySelector(selector);
+    input?.addEventListener("input", () => {
+      g.filter[key] = splitCSV(input.value);
+      checkDirtyState();
+    });
+    input?.addEventListener("change", () => renderGroups(root));
+  }
 }
 
 function collectGroupRuleReferences(state, groupIdx) {
@@ -1817,7 +1961,7 @@ function openDeleteGroupModal(groupIdx, root) {
         if (document.getElementById("apply-status")?.dataset.phase === "error") {
           setApplyStatus("");
         }
-        markDirty();
+        checkDirtyState();
         closeModal();
         renderGroups(root);
         if (totalCount > 0) {
@@ -1958,12 +2102,12 @@ function renderRules(root) {
       rt.rules.splice(pos++, 0, { id: `rt-${Date.now()}-${pos}`, ...JSON.parse(JSON.stringify(r)) });
     }
     if (rt.mode === "dsl") rt.rawDsl = renderRoutingDSLFromRules(rt.rules, rt.fallback);
-    markDirty();
+    checkDirtyState();
     toast(`已插入「${preset.title}」`, "success");
     renderRules(root);
   });
 
-  root.querySelector("#rt-fb")?.addEventListener("change", (e) => { rt.fallback = e.target.value; markDirty(); });
+  root.querySelector("#rt-fb")?.addEventListener("change", (e) => { rt.fallback = e.target.value; checkDirtyState(); });
 
   root.querySelector("#rt-vis")?.addEventListener("click", async () => {
     if (rt.mode === "dsl" && rt.rawDsl) {
@@ -1983,7 +2127,7 @@ function renderRules(root) {
     rt.mode = "dsl";
     renderRules(root);
   });
-  root.querySelector("#rt-dsl-area")?.addEventListener("input", (e) => { rt.rawDsl = e.target.value; markDirty(); });
+  root.querySelector("#rt-dsl-area")?.addEventListener("input", (e) => { rt.rawDsl = e.target.value; checkDirtyState(); });
   root.querySelector("#rt-parse-back")?.addEventListener("click", async () => {
     try {
       const dsl = root.querySelector("#rt-dsl-area").value;
@@ -1992,7 +2136,7 @@ function renderRules(root) {
         rt.rules = res.rules || [];
         rt.fallback = res.fallback || rt.fallback;
         rt.mode = "visual";
-        markDirty();
+        checkDirtyState();
         renderRules(root);
       } else {
         toast(res.error || "解析分流 DSL 失败", "error");
@@ -2009,21 +2153,21 @@ function renderRules(root) {
     setTimeout(() => document.getElementById("geodata-panel")?.scrollIntoView({ behavior: "smooth", block: "center" }), 60);
   });
   root.querySelectorAll("[data-r-tog]").forEach((c) => {
-    c.addEventListener("change", () => { rt.rules[Number(c.dataset.rTog)].enabled = c.checked; markDirty(); renderRules(root); });
+    c.addEventListener("change", () => { rt.rules[Number(c.dataset.rTog)].enabled = c.checked; checkDirtyState(); renderRules(root); });
   });
   root.querySelectorAll("[data-r-ob]").forEach((s) => {
-    s.addEventListener("change", () => { rt.rules[Number(s.dataset.rOb)].outbound = s.value; markDirty(); });
+    s.addEventListener("change", () => { rt.rules[Number(s.dataset.rOb)].outbound = s.value; checkDirtyState(); });
   });
   root.querySelectorAll("[data-r-up]").forEach((b) => {
     b.addEventListener("click", () => {
       const i = Number(b.dataset.rUp);
-      if (i > 0) { [rt.rules[i - 1], rt.rules[i]] = [rt.rules[i], rt.rules[i - 1]]; markDirty(); renderRules(root); }
+      if (i > 0) { [rt.rules[i - 1], rt.rules[i]] = [rt.rules[i], rt.rules[i - 1]]; checkDirtyState(); renderRules(root); }
     });
   });
   root.querySelectorAll("[data-r-dn]").forEach((b) => {
     b.addEventListener("click", () => {
       const i = Number(b.dataset.rDn);
-      if (i < rt.rules.length - 1) { [rt.rules[i + 1], rt.rules[i]] = [rt.rules[i], rt.rules[i + 1]]; markDirty(); renderRules(root); }
+      if (i < rt.rules.length - 1) { [rt.rules[i + 1], rt.rules[i]] = [rt.rules[i], rt.rules[i + 1]]; checkDirtyState(); renderRules(root); }
     });
   });
   root.querySelectorAll("[data-r-ed]").forEach((b) => {
@@ -2031,7 +2175,7 @@ function renderRules(root) {
     b.addEventListener("click", () => openRuleModal(rt.rules[i], i));
   });
   root.querySelectorAll("[data-r-rm]").forEach((b) => {
-    b.addEventListener("click", () => { rt.rules.splice(Number(b.dataset.rRm), 1); markDirty(); renderRules(root); });
+    b.addEventListener("click", () => { rt.rules.splice(Number(b.dataset.rRm), 1); checkDirtyState(); renderRules(root); });
   });
 }
 
@@ -2047,12 +2191,13 @@ function openRuleModal(existing, idx) {
         conditions: [{ negate: false, field: "domain", value: "suffix:example.com" }],
         outbound: store.state.groups[0]?.name || "direct",
       };
-  if (!rule.conditions?.length) {
-    rule.conditions = [{ negate: false, field: "domain", value: rule.rawExpr || "" }];
+  const isRawRule = Boolean(rule.rawExpr && (!rule.conditions || rule.conditions.length === 0));
+  if (!isRawRule && !rule.conditions?.length) {
+    rule.conditions = [{ negate: false, field: "domain", value: "" }];
   }
 
   const renderConds = () =>
-    rule.conditions
+    (rule.conditions || [])
       .map(
         (c, i) => `
         <div style="display:flex;gap:8px;margin-bottom:8px;">
@@ -2083,13 +2228,20 @@ function openRuleModal(existing, idx) {
           <label class="field-label">备注说明 (可选)</label>
           <input id="m-r-name" class="input" value="${escapeHTML(rule.name || "")}" placeholder="如：国内直连" />
         </div>
-        <div class="field full">
-          <label class="field-label">
-            <span>匹配条件 (多条件同时满足)</span>
-            <button type="button" class="btn btn-sm" id="m-r-addc">+ 添加条件</button>
-          </label>
-          <div id="m-r-conds">${renderConds()}</div>
-        </div>
+        ${
+          isRawRule
+            ? `<div class="field full">
+                 <label class="field-label">原始 DSL 条件表达式 (高级语法，保留原样)</label>
+                 <input id="m-r-raw" class="input mono" value="${escapeHTML(rule.rawExpr || "")}" placeholder="如：domain(geosite:cn) || dip(geoip:cn)" />
+               </div>`
+            : `<div class="field full">
+                 <label class="field-label">
+                   <span>匹配条件 (多条件同时满足)</span>
+                   <button type="button" class="btn btn-sm" id="m-r-addc">+ 添加条件</button>
+                 </label>
+                 <div id="m-r-conds">${renderConds()}</div>
+               </div>`
+        }
       </div>
     `,
     footerHTML: `<button class="btn" id="m-c">取消</button><button class="btn btn-primary" id="m-s">确定</button>`,
@@ -2106,20 +2258,27 @@ function openRuleModal(existing, idx) {
           })
         );
       };
-      bind();
-      box.querySelector("#m-r-addc")?.addEventListener("click", () => {
-        rule.conditions.push({ negate: false, field: "dport", value: "443" });
-        box.querySelector("#m-r-conds").innerHTML = renderConds();
+      if (!isRawRule) {
         bind();
-      });
+        box.querySelector("#m-r-addc")?.addEventListener("click", () => {
+          rule.conditions.push({ negate: false, field: "dport", value: "443" });
+          box.querySelector("#m-r-conds").innerHTML = renderConds();
+          bind();
+        });
+      }
       box.querySelector("#m-c")?.addEventListener("click", closeModal);
       box.querySelector("#m-s")?.addEventListener("click", () => {
         rule.outbound = box.querySelector("#m-r-ob").value;
         rule.name = box.querySelector("#m-r-name").value.trim();
-        rule.rawExpr = "";
+        if (isRawRule) {
+          rule.rawExpr = box.querySelector("#m-r-raw").value.trim();
+          rule.conditions = [];
+        } else {
+          rule.rawExpr = "";
+        }
         if (idx >= 0) store.state.routing.rules[idx] = rule;
         else store.state.routing.rules.unshift(rule);
-        markDirty();
+        checkDirtyState();
         closeModal();
         renderPage();
       });
@@ -2163,6 +2322,9 @@ function renderSystem(root) {
 }
 
 function renderSysNetDNS(container) {
+  const aaaaExpr = "qtype(aaaa) && !qname(geosite:cn, geosite:private)";
+  const managedAAAA = (store.configDae || "").split("\n").some(line => line.trim() === aaaaExpr + " -> reject") &&
+    !(store.state.dns.requestRules || []).some(rule => rule.enabled !== false && rule.expr === aaaaExpr && rule.target === "reject");
   const g = store.state.global;
   const dns = store.state.dns;
   const ifaces = (store.doctor?.interfaces || [])
@@ -2330,6 +2492,7 @@ function renderSysNetDNS(container) {
                 <table class="data-table">
                   <thead><tr><th style="width:52px;">启用</th><th>匹配条件</th><th>目标上游</th></tr></thead>
                   <tbody>
+                    ${managedAAAA ? `<tr><td><span title="由「核心与接口」的 IPv6 策略控制">自动</span></td><td class="mono">${escapeHTML(aaaaExpr)}</td><td class="mono">reject</td></tr>` : ""}
                     ${(dns.requestRules || [])
                       .map(
                         (r, idx) => `
@@ -2387,12 +2550,18 @@ function renderSysNetDNS(container) {
   container.querySelectorAll("[data-lan-pick]").forEach((b) => {
     b.addEventListener("click", () => {
       g.lanInterfaces = toggleItem(g.lanInterfaces || [], b.dataset.lanPick);
-      markDirty();
+      checkDirtyState();
       renderSysNetDNS(container);
     });
   });
 
-  const bindG = (sel, fn) => container.querySelector(sel)?.addEventListener("change", (e) => { fn(e.target); markDirty(); });
+  const bindG = (sel, fn) => {
+    const el = container.querySelector(sel);
+    el?.addEventListener(el.matches("select, [type=checkbox]") ? "change" : "input", () => {
+      fn(el);
+      checkDirtyState();
+    });
+  };
   bindG("#s-wan", (el) => (g.wanInterface = el.value.trim()));
   bindG("#s-dial", (el) => (g.dialMode = el.value));
   bindG("#s-tls", (el) => (g.tlsImplementation = el.value));
@@ -2417,7 +2586,7 @@ function renderSysNetDNS(container) {
       const res = await apiFetch("/api/v1/auth/update", { method: "POST", body: JSON.stringify({ enabled, username, password }) });
       if (res.ok) {
         store.token = res.token || store.token;
-        localStorage.setItem("daed_next_token", store.token);
+        setStoredToken(store.token);
         store.state.auth = res.auth;
         passInput.value = "";
         toast("密码保护设置已更新", "success");
@@ -2435,6 +2604,7 @@ function renderSysNetDNS(container) {
     const raw = String(dslText ?? dns.rawDsl ?? "").trim();
     if (!raw) {
       dns.mode = "visual";
+      checkDirtyState();
       renderSysNetDNS(container);
       return;
     }
@@ -2457,7 +2627,7 @@ function renderSysNetDNS(container) {
         }
       }
       dns.mode = "visual";
-      markDirty();
+      checkDirtyState();
       renderSysNetDNS(container);
     } catch (err) {
       toast("解析 DNS DSL 失败：" + err.message, "error");
@@ -2476,29 +2646,29 @@ function renderSysNetDNS(container) {
     if (dns.mode !== "dsl") {
       dns.rawDsl = renderDNSDSLFromVisual(dns);
       dns.mode = "dsl";
-      markDirty();
+      checkDirtyState();
       renderSysNetDNS(container);
     }
   });
-  container.querySelector("#dns-raw-txt")?.addEventListener("input", (e) => { dns.rawDsl = e.target.value; markDirty(); });
+  container.querySelector("#dns-raw-txt")?.addEventListener("input", (e) => { dns.rawDsl = e.target.value; checkDirtyState(); });
   bindG("#dns-bind", (el) => (dns.bind = el.value.trim()));
   bindG("#dns-fb", (el) => (dns.requestFallback = el.value));
 
   container.querySelectorAll("[data-up-url]").forEach((inp) => {
-    inp.addEventListener("change", () => { dns.upstreams[Number(inp.dataset.upUrl)].url = inp.value.trim(); markDirty(); });
+    inp.addEventListener("input", () => { dns.upstreams[Number(inp.dataset.upUrl)].url = inp.value.trim(); checkDirtyState(); });
   });
   container.querySelectorAll("[data-up-rm]").forEach((b) => {
     b.addEventListener("click", () => openDeleteDnsUpstreamModal(Number(b.dataset.upRm), container));
   });
   container.querySelectorAll("[data-dreq-tog]").forEach((c) => {
-    c.addEventListener("change", () => { dns.requestRules[Number(c.dataset.dreqTog)].enabled = c.checked; markDirty(); renderSysNetDNS(container); });
+    c.addEventListener("change", () => { dns.requestRules[Number(c.dataset.dreqTog)].enabled = c.checked; checkDirtyState(); renderSysNetDNS(container); });
   });
   container.querySelectorAll("[data-dresp-tog]").forEach((c) => {
-    c.addEventListener("change", () => { dns.responseRules[Number(c.dataset.drespTog)].enabled = c.checked; markDirty(); renderSysNetDNS(container); });
+    c.addEventListener("change", () => { dns.responseRules[Number(c.dataset.drespTog)].enabled = c.checked; checkDirtyState(); renderSysNetDNS(container); });
   });
   container.querySelector("#dns-add-up")?.addEventListener("click", () => {
     dns.upstreams.push({ tag: `dns_${dns.upstreams.length + 1}`, url: "https://1.1.1.1/dns-query", note: "" });
-    markDirty();
+    checkDirtyState();
     renderSysNetDNS(container);
   });
 }
@@ -2559,7 +2729,7 @@ function openDeleteDnsUpstreamModal(upIdx, container) {
         }
         upstreams.splice(upIdx, 1);
         dns.rawDsl = renderDNSDSLFromVisual(dns);
-        markDirty();
+        checkDirtyState();
         closeModal();
         renderSysNetDNS(container);
         toast(
@@ -2582,6 +2752,7 @@ async function renderSysConfigFile(container) {
     });
     if (syncRes.configDae) store.configDae = syncRes.configDae;
   } catch (_) {}
+  if (!container.isConnected || store.activeTab !== "system" || store.systemSubTab !== "configfile") return;
 
   const snaps = store.state.snapshots || [];
   const isZeroNodeDirect = Boolean(store.state.directWithoutNodes && activeNodes(store.state).length === 0);
@@ -2606,7 +2777,7 @@ async function renderSysConfigFile(container) {
           ? `<div class="info-banner">当前尚无可用代理节点，运行中的 <code class="mono">config.dae</code> 已自动切换为安全直连回退配置；您预设的完整策略组与分流规则模板已安全保留，导入节点并点击「保存并应用」后将自动恢复完整分流。</div>`
           : ""
       }
-      <textarea id="cfg-raw-editor" class="code-area mono" style="min-height:440px;">${escapeHTML(store.configDae)}</textarea>
+      <textarea id="cfg-raw-editor" class="code-area mono" style="min-height:440px;">${escapeHTML(rawDraft ?? store.configDae)}</textarea>
     </div>
 
     ${
@@ -2638,16 +2809,18 @@ async function renderSysConfigFile(container) {
     }
   `;
 
-  container.querySelector("#cfg-btn-copy")?.addEventListener("click", () => {
-    navigator.clipboard?.writeText(container.querySelector("#cfg-raw-editor").value);
-    toast("已复制配置文件内容", "success");
+  container.querySelector("#cfg-btn-copy")?.addEventListener("click", async () => {
+    const ok = await copyTextSafe(container.querySelector("#cfg-raw-editor").value);
+    toast(ok ? "已复制配置文件内容" : "复制失败，请手动全选复制", ok ? "success" : "error");
   });
   container.querySelector("#cfg-btn-dl")?.addEventListener("click", () => {
     const blob = new Blob([container.querySelector("#cfg-raw-editor").value], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = "config.dae";
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
   container.querySelector("#cfg-btn-reset")?.addEventListener("click", () => {
     openResetDefaultsModal();
@@ -2670,39 +2843,12 @@ async function renderSysConfigFile(container) {
       snapBtn.disabled = false;
     }
   });
-  container.querySelector("#cfg-btn-apply-raw")?.addEventListener("click", async () => {
-    if (store.applying) return;
-    const configDae = container.querySelector("#cfg-raw-editor").value;
-    store.applying = true;
-    syncApplyControls();
-    setApplyStatus("正在解析并热重载 config.dae…", "pending");
-    try {
-      const imp = await apiFetch("/api/v1/config/import", {
-        method: "POST",
-        timeoutMs: 145000,
-        body: JSON.stringify({ configDae, apply: true }),
-      });
-      if (!imp.ok) {
-        throw new Error(imp.error || "语法解析或内核校验未通过");
-      }
-      store.state = normalizeState(imp.state);
-      store.configDae = imp.configDae;
-      if (imp.stats) store.stats = imp.stats;
-      if (imp.logs) store.logs = imp.logs;
-      syncDirtyUI(false);
-      setApplyStatus("config.dae 已解析并热重载生效", "success");
-      toast("config.dae 已解析并热重载生效", "success");
-      syncHeader();
-      renderPage();
-      checkConnectivitySilent();
-    } catch (err) {
-      setApplyStatus("应用失败：" + err.message, "error");
-      toast("应用失败：" + err.message, "error");
-    } finally {
-      store.applying = false;
-      syncApplyControls();
-    }
+  const rawEditor = container.querySelector("#cfg-raw-editor");
+  rawEditor.addEventListener("input", () => {
+    rawDraft = rawEditor.value === store.configDae ? null : rawEditor.value;
+    checkDirtyState();
   });
+  container.querySelector("#cfg-btn-apply-raw")?.addEventListener("click", () => applyRawConfig(rawEditor.value));
   container.querySelectorAll("[data-snap-del]").forEach((b) => {
     b.addEventListener("click", () => {
       const snapshot = store.state.snapshots.find((sn) => sn.id === b.dataset.snapDel);
@@ -2757,7 +2903,7 @@ function openResetDefaultsModal() {
           store.configDae = result.configDae || "";
           store.stats = result.stats || store.stats;
           store.selectedGroupIdx = 0;
-          syncDirtyUI(false);
+          saveBaseline();
           setApplyStatus("已恢复通用默认配置", "success");
           closeModal();
           syncHeader();
@@ -2849,7 +2995,7 @@ function openRestoreSnapshotModal(snapshot) {
           store.configDae = res.configDae || "";
           if (res.stats) store.stats = res.stats;
           if (res.logs) store.logs = res.logs;
-          syncDirtyUI(false);
+          saveBaseline();
           const doneMsg = willReload ? `已恢复快照「${snapshot.name}」并热重载生效` : `已恢复快照「${snapshot.name}」`;
           setApplyStatus(doneMsg, "success");
           closeModal();
@@ -2891,8 +3037,11 @@ function bindCoreUpdate(container) {
       status.textContent = freshInstall
         ? `当前未安装内核 · 最新官方稳定版 ${version}`
         : `当前 ${release.current} · 最新稳定版 ${version}`;
-      releaseLink.href = release.url;
-      releaseLink.classList.remove("hidden");
+      const safeUrl = safeExternalURL(release.url);
+      if (safeUrl) {
+        releaseLink.href = safeUrl;
+        releaseLink.classList.remove("hidden");
+      }
       if (release.installable) {
         install.textContent = freshInstall ? "一键下载并安装" : "下载并更新";
         install.classList.remove("hidden");
@@ -3029,8 +3178,11 @@ function bindPanelUpdate(container) {
       if (release.error) throw new Error(release.error);
       latestVersion = release.latest;
       checkedRepo = release.repo;
-      releaseLink.href = release.url;
-      releaseLink.classList.remove("hidden");
+      const safeUrl = safeExternalURL(release.url);
+      if (safeUrl) {
+        releaseLink.href = safeUrl;
+        releaseLink.classList.remove("hidden");
+      }
       if (release.available) {
         statusEl.textContent = `当前 ${release.current} · 发现新版本 ${latestVersion}`;
         if (release.installable && store.state.auth?.enabled) {
@@ -3343,13 +3495,13 @@ function renderSysLogs(container) {
           <div>
             <div style="display:flex;align-items:center;gap:8px;">
               <span class="panel-title">DaeStudio 面板更新</span>
-              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.3")}</span>
+              <span class="tag tag-primary mono">${escapeHTML(store.panelVersion || "v2.0.4")}</span>
             </div>
-            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.3")} · 支持在线检测与 SHA-256 校验升级</div>
+            <div id="panel-update-status" class="section-sub" aria-live="polite">当前版本 ${escapeHTML(store.panelVersion || "v2.0.4")} · 支持在线检测与 SHA-256 校验升级</div>
           </div>
           <div class="toolbar">
             <a id="panel-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>
-            <button class="btn btn-sm" id="panel-check">检测更新</button>
+            <button class="btn btn-sm" id="panel-check">检查更新</button>
             <button class="btn btn-primary btn-sm hidden" id="panel-install">一键升级</button>
           </div>
         </div>
@@ -3374,13 +3526,24 @@ function renderSysLogs(container) {
           </div>
           <div class="toolbar">
             <a id="core-release-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">发行说明</a>
-            <button class="btn btn-sm" id="core-check">${!store.stats?.mockMode && store.doctor?.daeBinaryFound === false ? "检测最新内核" : "检查更新"}</button>
+            <button class="btn btn-sm" id="core-check">检查更新</button>
             <button class="btn btn-primary btn-sm hidden" id="core-install">下载并安装</button>
           </div>
         </div>
       </div>
     </div>
 
+    <form class="panel panel-pad" id="core-admin">
+      <details><summary>内核安装与卸载</summary>
+        <div class="form-grid"><label>GitHub 镜像前缀<input class="input" name="mirror" type="url" placeholder="https://gh-proxy.com/"></label>
+        <label>临时局域网代理<input class="input" type="url" name="proxy" placeholder="http://192.168.1.10:7890"></label></div>
+        <div class="toolbar"><button class="btn" value="online">在线安装</button>
+          <input type="file" name="archive" aria-label="dae ZIP 或裸二进制">
+          <button class="btn" value="upload">安装本地内核</button>
+          <button class="btn btn-danger-text" value="uninstall">卸载内核</button>
+        </div><output role="status"></output>
+      </details>
+    </form>
     <div id="geodata-panel" class="panel">
       <div class="panel-head">
         <div>
@@ -3434,6 +3597,12 @@ function renderSysLogs(container) {
         ${geoCfg.lastUpdatedAt ? `<span class="mono">最近执行：${escapeHTML(formatDateTimeShort(geoCfg.lastUpdatedAt))}</span>` : ""}
       </div>
     </div>
+    <div class="panel panel-pad">
+      <label class="field-label">启用 IPv6 代理 <span class="toggle"><input type="checkbox" id="ipv6-proxy" ${store.state.ipv6Proxy?"checked":""}><span class="toggle-slider"></span></span></label>
+      <label id="ipv6-options" ${store.state.ipv6Proxy?"hidden":""}>关闭代理时的 IPv6 策略
+        <select class="select" id="ipv6-mode">${[["cn_direct_block_foreign_aaaa","国内直连，屏蔽境外 AAAA"],["ipv4_only","双栈域名优先 IPv4"],["direct_all","所有 IPv6 直连"]].map(([v,t])=>`<option value="${v}" ${store.state.ipv6Mode===v?"selected":""}>${t}</option>`).join("")}</select>
+      </label>
+    </div>
     <div class="conn-bar">
       ${checks
         .map((c) => {
@@ -3461,6 +3630,8 @@ function renderSysLogs(container) {
       <div class="panel-head">
         <div class="toolbar">
           <span class="panel-title">运行日志</span>
+          <label>内核日志级别 <select class="select select-sm" id="lg-kernel">${["error","warn","info","debug"].map(v=>`<option ${store.state.global.logLevel===v?"selected":""}>${v}</option>`).join("")}</select></label>
+          <button class="btn btn-sm" id="lg-order">${store.oldestLogs ? "最旧在前" : "最新在前"}</button>
           <select id="lg-source" class="select select-sm" aria-label="日志来源">
             <option value="core" ${store.logSource === 'core' ? 'selected' : ''}>dae 内核日志</option>
             <option value="panel" ${store.logSource === 'panel' ? 'selected' : ''}>面板操作记录</option>
@@ -3480,7 +3651,12 @@ function renderSysLogs(container) {
 
   bindPanelUpdate(container);
   bindCoreUpdate(container);
+  bindCoreAdmin(container,{apiFetch,store,toast,loadBootstrap});
   bindGeoDataPanel(container);
+  container.querySelector("#ipv6-proxy").onchange=e=>{store.state.ipv6Mode ||= "cn_direct_block_foreign_aaaa";store.state.ipv6Proxy=e.target.checked;container.querySelector("#ipv6-options").hidden=e.target.checked;checkDirtyState();};
+  container.querySelector("#ipv6-mode").onchange=e=>{store.state.ipv6Mode=e.target.value;checkDirtyState();};
+  container.querySelector("#lg-kernel").onchange = e => { store.state.global.logLevel=e.target.value; checkDirtyState(); };
+  container.querySelector("#lg-order").onclick = e => { store.oldestLogs=!store.oldestLogs; e.currentTarget.textContent=store.oldestLogs?"最旧在前":"最新在前"; renderLogsListDOM(); };
   renderLogsListDOM();
 
   container.querySelector("#lg-source")?.addEventListener("change", (e) => {
@@ -3492,9 +3668,14 @@ function renderSysLogs(container) {
   container.querySelector("#lg-lvl")?.addEventListener("change", (e) => { store.logLevelFilter = e.target.value; renderLogsListDOM(); });
   container.querySelector("#lg-q")?.addEventListener("input", (e) => { store.logSearch = e.target.value; renderLogsListDOM(); });
   container.querySelector("#lg-clear")?.addEventListener("click", async () => {
-    const res = await apiFetch("/api/v1/logs/clear", { method: "POST", body: "{}" });
-    store.logs = res.logs || [];
-    renderLogsListDOM();
+    try {
+      const res = await apiFetch("/api/v1/logs/clear", { method: "POST", body: "{}" });
+      if (!res.ok) { toast(res.error || "清空失败", "error"); return; }
+      store.logs = res.logs || [];
+      renderLogsListDOM();
+    } catch (err) {
+      toast("清空失败：" + err.message, "error");
+    }
   });
 }
 
@@ -3509,25 +3690,28 @@ function renderLogsListDOM() {
   const rows = (store.logs || []).filter((l) => {
     const source = l.source || (l.time === 'dae' ? 'core' : 'panel');
     if (source !== store.logSource) return false;
-    if (store.logLevelFilter !== "ALL" && l.level !== store.logLevelFilter) return false;
-    if (q && !`${l.level} ${l.message}`.toLowerCase().includes(q)) return false;
+    const lvl = String(l.level || "info");
+    if (store.logLevelFilter !== "ALL" && lvl !== store.logLevelFilter) return false;
+    if (q && !`${lvl} ${l.message || ""}`.toLowerCase().includes(q)) return false;
     return true;
   });
+  if (!store.oldestLogs) rows.reverse();
   const html =
     rows
-      .map(
-        (l) => `
+      .map((l) => {
+        const lvl = String(l.level || "info");
+        return `
         <div class="log-row">
-          <span class="log-ts">[${escapeHTML(l.time)}]</span>
-          <span class="log-${escapeHTML(l.level)}">${escapeHTML(l.level.toUpperCase())}</span>
-          <span>${escapeHTML(l.message)}</span>
-        </div>`
-      )
+          <span class="log-ts">[${escapeHTML(l.time || "")}]</span>
+          <span class="log-${escapeHTML(lvl)}">${escapeHTML(lvl.toUpperCase())}</span>
+          <span>${escapeHTML(l.message || "")}</span>
+        </div>`;
+      })
       .join("") || `<div class="text-muted">${store.logSource === 'core' ? '暂无内核日志；请确认内核运行状态及日志级别。' : '暂无面板操作记录'}</div>`;
   if (box.dataset.logContent !== html) {
     box.innerHTML = html;
     box.dataset.logContent = html;
-    box.scrollTop = follow ? box.scrollHeight : oldScroll;
+    box.scrollTop = store.oldestLogs && follow ? box.scrollHeight : oldScroll;
   }
 }
 
@@ -3562,7 +3746,7 @@ function openLoginModal() {
           });
           if (res.ok && res.token) {
             store.token = res.token;
-            localStorage.setItem("daed_next_token", res.token);
+            setStoredToken(res.token);
             closeModal(true);
             await loadBootstrap();
             checkConnectivitySilent();

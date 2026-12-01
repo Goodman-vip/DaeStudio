@@ -7,6 +7,8 @@ Builds clean, zero-xattr multi-format Linux / OpenWrt / iStoreOS / Debian instal
   - Offline .tar.gz bundles (x86_64, amd64, x86_32, arm64, universal)
 """
 
+import json
+from pathlib import Path
 import gzip
 import hashlib
 import io
@@ -17,7 +19,7 @@ import time
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DIST_DIR = os.path.join(ROOT_DIR, "dist")
-VERSION = os.environ.get("DAED_NEXT_VERSION", "2.0.3")
+VERSION = os.environ.get("DAED_NEXT_VERSION", "2.0.4")
 MTIME = int(time.time())
 
 
@@ -115,50 +117,24 @@ __ARCHIVE_BELOW__
 
 
 def build_openwrt_ipk(out_path: str, bin_bytes: bytes, pkg_arch: str, desc_arch: str) -> None:
-    init_bytes = open(os.path.join(ROOT_DIR, "deploy/openwrt/daed-next.init"), "rb").read()
-    menu_bytes = open(os.path.join(ROOT_DIR, "deploy/openwrt/luci/menu.json"), "rb").read()
-    acl_bytes = open(os.path.join(ROOT_DIR, "deploy/openwrt/luci/acl.json"), "rb").read()
-    view_bytes = open(os.path.join(ROOT_DIR, "deploy/openwrt/luci/view.js"), "rb").read()
-
-    # Align procd command flags in init script with /etc/dae/daed-next
-    init_script = b"""#!/bin/sh /etc/rc.common
-START=99
-STOP=10
-USE_PROCD=1
-
-PROG="/usr/bin/daed-next"
-DATA_DIR="/etc/dae/daed-next"
-CONF_FILE="/etc/dae/config.dae"
-
-start_service() {
-    mkdir -p "$DATA_DIR"
-    procd_open_instance
-    procd_set_param command "$PROG" -listen ":2023" -data "$DATA_DIR" -config "$CONF_FILE" -dae-bin "/usr/bin/dae"
-    procd_set_param limits memlock="unlimited" nofile="1048576 1048576"
-    procd_set_param respawn
-    procd_set_param stdout 1
-    procd_set_param stderr 1
-    procd_close_instance
-}
-"""
-    _ = init_bytes
-
+    paths = json.loads((Path(ROOT_DIR) / "deploy/openwrt/files.json").read_text())
     data_entries = [
-        ("usr/share/daestudio/uninstall.sh", open(os.path.join(ROOT_DIR, "scripts/uninstall.sh"), "rb").read(), 0o755),
-        ("usr/share/doc/daed-next/LICENSE", open(os.path.join(ROOT_DIR, "LICENSE"), "rb").read(), 0o644),
+        ("usr/share/daestudio/uninstall.sh", (Path(ROOT_DIR) / "scripts/uninstall.sh").read_bytes(), 0o755),
+        ("usr/share/doc/daed-next/LICENSE", (Path(ROOT_DIR) / "LICENSE").read_bytes(), 0o644),
         ("usr/bin/daed-next", bin_bytes, 0o755),
-        ("etc/init.d/daed-next", init_script, 0o755),
-        ("usr/share/luci/menu.d/luci-app-daed-next.json", menu_bytes, 0o644),
-        ("usr/share/rpcd/acl.d/luci-app-daed-next.json", acl_bytes, 0o644),
-        ("www/luci-static/resources/view/daed-next/main.js", view_bytes, 0o644),
     ]
+    for source, dest in paths.items():
+        mode = 0o755 if "/init.d/" in dest or "/libexec/" in dest else 0o644
+        if dest.startswith("/etc/config/"):
+            mode = 0o600
+        data_entries.append((dest.lstrip("/"), (Path(ROOT_DIR) / source).read_bytes(), mode))
     data_tgz = _tar_bytes(data_entries)
     installed_size = sum(len(x[1]) for x in data_entries)
 
     control_text = (
         f"Package: luci-app-daed-next\n"
         f"Version: {VERSION}-1\n"
-        f"Depends: libc\n"
+        f"Depends: libc, cgi-io\n"
         f"License: MIT\n"
         f"Section: luci\n"
         f"Architecture: {pkg_arch}\n"
@@ -169,6 +145,7 @@ start_service() {
 
     postinst = b"""#!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
+rm -f /usr/share/luci/menu.d/luci-app-daed-next.json /www/luci-static/resources/view/daed-next/overview.js /www/luci-static/resources/view/daed-next/rules.js /www/luci-static/resources/view/daed-next/rules-82032a90.js
 mkdir -p /etc/dae/daed-next /usr/share/dae /var/log/dae
 chmod 0755 /usr/share/dae /var/log/dae 2>/dev/null || true
 if [ -f /etc/dae/config.dae ] && [ ! -f /etc/dae/config.dae.orig_bak ]; then
@@ -218,7 +195,7 @@ reload_service() {
 DAEINITEOF
     chmod 0755 /etc/init.d/dae
 fi
-if [ ! -f /etc/config/dae ] || ! grep -q "config dae 'config'" /etc/config/dae 2>/dev/null; then
+if [ ! -e /etc/config/dae ] && [ ! -L /etc/config/dae ]; then
     cat << 'DAECFG' > /etc/config/dae
 config dae 'config'
 	option enabled '1'
@@ -261,6 +238,7 @@ exit 0
     control_tgz = _tar_bytes([
         ("preinst", preinst, 0o755),
         ("control", control_text, 0o644),
+        ("conffiles", b"/etc/config/daestudio\n", 0o644),
         ("postinst", postinst, 0o755),
         ("prerm", prerm, 0o755),
         ("postrm", postrm, 0o755),
@@ -499,17 +477,18 @@ def main() -> None:
 
     # Menu-only package for devices running a separately installed panel.
     luci_dir = os.path.join(ROOT_DIR, "deploy/openwrt/luci")
+    panel_menu = json.loads((Path(luci_dir) / "menu.json").read_text())
+    panel_action = panel_menu["admin/services/daestudio"]["action"]
     paths = [
-        ("menu.json", "usr/share/luci/menu.d/luci-app-daed-next.json"),
+        ("menu.json", "usr/share/luci/menu.d/luci-app-daestudio.json"),
         ("acl.json", "usr/share/rpcd/acl.d/luci-app-daed-next.json"),
-        ("view.js", "www/luci-static/resources/view/daed-next/main.js"),
+        ("view.js", f"www/luci-static/resources/view/{panel_action['path']}.js"),
     ]
     metadata = (
         f"Package: luci-app-daestudio\nVersion: {VERSION}-1\nArchitecture: all\n"
-        "Depends: luci-base\nConflicts: luci-app-daed-next\nLicense: MIT\n"
+        "Depends: luci-base, cgi-io\nConflicts: luci-app-daed-next\nLicense: MIT\n"
         "Description: LuCI menu for an existing DaeStudio panel\n"
     ).encode()
-    from pathlib import Path
     menu_payload = [(dest, (Path(luci_dir) / src).read_bytes(), 0o644) for src, dest in paths]
     (Path(DIST_DIR) / "luci-app-daestudio_all.ipk").write_bytes(_tar_bytes([
         ("debian-binary", b"2.0\n", 0o644),

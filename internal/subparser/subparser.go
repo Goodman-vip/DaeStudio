@@ -53,7 +53,7 @@ func ParseUserInfoHeader(hdr string) SubMeta {
 
 // ParseSubscriptionContent parses raw subscription text (URI list, Base64, Clash YAML, or Sing-box JSON) into standard dae Node objects.
 func ParseSubscriptionContent(raw string, subID, subTag, excludeRegex string) ([]model.Node, string, error) {
-	trimmed := strings.TrimSpace(raw)
+	trimmed := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "\ufeff"))
 	if trimmed == "" {
 		return nil, "empty", fmt.Errorf("订阅内容为空")
 	}
@@ -63,47 +63,62 @@ func ParseSubscriptionContent(raw string, subID, subTag, excludeRegex string) ([
 		return nil, "invalid_regex", err
 	}
 
-	// 1. Detect Sing-box JSON (`{"outbounds": [...]}`)
-	if strings.HasPrefix(trimmed, "{") {
-		nodes, err := parseSingboxJSON(trimmed, subID, subTag)
-		if err == nil && len(nodes) > 0 {
-			return finalizeFilteredNodes(nodes, excludeRe, "singbox")
-		}
+	if strings.HasPrefix(trimmed, "<") {
+		return nil, "html", fmt.Errorf("订阅返回 HTML 或标记页面")
 	}
-
-	// 2. Detect Clash / Mihomo YAML (`proxies:`)
-	if strings.Contains(trimmed, "proxies:") {
+	if clashHeader.MatchString(trimmed) {
 		nodes := parseClashYAML(trimmed, subID, subTag)
-		if len(nodes) > 0 {
-			return finalizeFilteredNodes(nodes, excludeRe, "clash")
+		if len(nodes) == 0 {
+			return nil, "clash", fmt.Errorf("Clash proxies 中没有可识别节点")
 		}
+		return finalizeFilteredNodes(nodes, excludeRe, "clash")
 	}
-
-	// 3. Try Base64 decoding if not directly starting with protocol schemes
-	detectedFormat := "uri"
-	decoded := trimmed
-	if !strings.Contains(trimmed, "://") {
-		if b, err := decodeBase64Flexible(trimmed); err == nil && strings.Contains(b, "://") {
-			decoded = b
-			detectedFormat = "base64"
+	if strings.HasPrefix(trimmed, "{") {
+		nodes, e := parseSingboxJSON(trimmed, subID, subTag)
+		if e != nil {
+			return nil, "singbox", fmt.Errorf("订阅 JSON 无效：%w", e)
 		}
+		if len(nodes) == 0 {
+			return nil, "singbox", fmt.Errorf("JSON outbounds 中没有可识别节点")
+		}
+		return finalizeFilteredNodes(nodes, excludeRe, "singbox")
 	}
-
-	// 4. Parse URI lines
-	var nodes []model.Node
-	for idx, line := range strings.Split(decoded, "\n") {
+	parseLines := func(body string) []model.Node {
+		var nodes []model.Node
+		for i, line := range strings.Split(body, "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "STATUS=") || strings.HasPrefix(line, "REMARKS=") {
+				continue
+			}
+			if n, ok := ParseNodeURI(line, subID, subTag, i+1); ok {
+				nodes = append(nodes, n)
+			}
+		}
+		return nodes
+	}
+	if nodes := parseLines(trimmed); len(nodes) > 0 {
+		return finalizeFilteredNodes(nodes, excludeRe, "uri")
+	}
+	var encoded []string
+	for _, line := range strings.Split(trimmed, "\n") {
 		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if n, ok := ParseNodeURI(line, subID, subTag, idx+1); ok {
-			nodes = append(nodes, n)
+		if !strings.HasPrefix(line, "STATUS=") && !strings.HasPrefix(line, "REMARKS=") {
+			encoded = append(encoded, strings.Fields(line)...)
 		}
 	}
-	if len(nodes) == 0 {
-		return nil, detectedFormat, fmt.Errorf("未识别到有效的代理节点（支持 Base64 / 节点链接 / Clash YAML / Sing-box JSON）")
+	if decoded, e := decodeBase64Flexible(strings.Join(encoded, "")); e == nil {
+		if nodes := parseLines(decoded); len(nodes) > 0 {
+			return finalizeFilteredNodes(nodes, excludeRe, "base64")
+		}
 	}
-	return finalizeFilteredNodes(nodes, excludeRe, detectedFormat)
+	return nil, "uri", fmt.Errorf("未识别到有效代理节点")
+}
+
+var clashHeader = regexp.MustCompile(`(?m)^proxies\s*:`)
+
+func WebLink(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && (u.RawQuery != "" || u.ForceQuery || (u.EscapedPath() != "" && u.EscapedPath() != "/") || (u.User == nil && u.Port() == ""))
 }
 
 func compileExcludeRegex(expr string) (*regexp.Regexp, error) {
@@ -162,6 +177,15 @@ func ParseNodeURI(uriStr, subID, subTag string, seq int) (model.Node, bool) {
 		scheme = "hysteria2"
 	}
 
+	switch scheme {
+	case "http", "https":
+		if WebLink(uriStr) {
+			return model.Node{}, false
+		}
+	case "vless", "vmess", "trojan", "ss", "ssr", "hysteria", "hysteria2", "tuic", "socks", "socks5", "socks5h", "anytls", "juicity", "naive", "naive+https":
+	default:
+		return model.Node{}, false
+	}
 	now := time.Now().UnixMilli()
 	node := model.Node{
 		ID:        fmt.Sprintf("node-%d-%d-%d", now, nodeIDCounter.Add(1), seq),
@@ -173,14 +197,41 @@ func ParseNodeURI(uriStr, subID, subTag string, seq int) (model.Node, bool) {
 		LatencyMs: -1,
 	}
 
+	if scheme == "ssr" {
+		decoded, e := decodeBase64Flexible(uriStr[idx+3:])
+		if e != nil {
+			return model.Node{}, false
+		}
+		main, query, _ := strings.Cut(decoded, "/?")
+		pieces := strings.Split(main, ":")
+		if len(pieces) < 6 {
+			return model.Node{}, false
+		}
+		at := len(pieces) - 5
+		port, e := strconv.Atoi(pieces[at])
+		host := strings.Trim(strings.Join(pieces[:at], ":"), "[]")
+		if e != nil || port < 1 || port > 65535 || host == "" {
+			return model.Node{}, false
+		}
+		params, _ := url.ParseQuery(query)
+		name, _ := decodeBase64Flexible(params.Get("remarks"))
+		if name == "" {
+			name = fmt.Sprintf("SSR-%s:%d", host, port)
+		}
+		node.Name, node.Address, node.Port, node.Tag, node.Region = name, host, port, buildTag(name, seq), DetectRegion(name)
+		return node, true
+	}
 	if scheme == "vmess" {
 		payload := strings.TrimPrefix(uriStr, uriStr[:idx+3])
 		if rawJSON, err := decodeBase64Flexible(payload); err == nil {
 			var vm map[string]any
 			if json.Unmarshal([]byte(rawJSON), &vm) == nil {
 				node.Name = strVal(vm["ps"], fmt.Sprintf("VMess-%d", seq))
-				node.Address = strVal(vm["add"], "")
+				node.Address = strings.Trim(strings.TrimSpace(strVal(vm["add"], "")), "[]")
 				node.Port = intVal(vm["port"], 443)
+				if node.Port < 1 || node.Port > 65535 {
+					return model.Node{}, false
+				}
 				node.Tag = buildTag(node.Name, seq)
 				node.Region = DetectRegion(node.Name)
 				return node, node.Address != ""
@@ -223,12 +274,21 @@ func ParseNodeURI(uriStr, subID, subTag string, seq int) (model.Node, bool) {
 						uuid = userPart[colonIdx+1:]
 					}
 					node.URI = normalizeShadowrocketVLESS(uuid, host, pStr, u.Query(), name)
+				} else if scheme == "ss" && userPart != "" {
+					cred := base64.URLEncoding.WithPadding(base64.NoPadding).EncodeToString([]byte(userPart))
+					u.User = url.User(cred)
 				}
 			}
 		}
 	}
 	if port == 0 {
 		port = 443
+		if scheme == "http" {
+			port = 80
+		}
+	}
+	if port < 1 || port > 65535 {
+		return model.Node{}, false
 	}
 	if name == "" {
 		name = fmt.Sprintf("%s-%s:%d", strings.ToUpper(scheme), host, port)
@@ -300,17 +360,112 @@ func parseSingboxJSON(raw, subID, subTag string) ([]model.Node, error) {
 			uri = fmt.Sprintf("ss://%s@%s:%d#%s", cred, host, port, url.PathEscape(tag))
 		case "trojan":
 			pass := strVal(ob["password"], "")
-			sni := nestedStr(ob, "tls", "server_name")
-			uri = fmt.Sprintf("trojan://%s@%s:%d?sni=%s#%s", url.QueryEscape(pass), host, port, url.QueryEscape(sni), url.PathEscape(tag))
+			q := url.Values{}
+			if sni := nestedStr(ob, "tls", "server_name"); sni != "" {
+				q.Set("sni", sni)
+			}
+			if nestedBool(ob, "tls", "insecure") {
+				q.Set("allowInsecure", "1")
+			}
+			applySingboxTransport(ob, q)
+			uri = fmt.Sprintf("trojan://%s@%s:%d?%s#%s", url.User(pass).String(), host, port, q.Encode(), url.PathEscape(tag))
 		case "vless":
 			uuid := strVal(ob["uuid"], "")
+			q := url.Values{}
+			q.Set("encryption", "none")
+			if tlsMap, ok := ob["tls"].(map[string]any); ok {
+				if enabled, _ := tlsMap["enabled"].(bool); enabled {
+					if reality, ok := tlsMap["reality"].(map[string]any); ok && boolVal(reality["enabled"]) {
+						q.Set("security", "reality")
+						if pbk := strVal(reality["public_key"], ""); pbk != "" {
+							q.Set("pbk", pbk)
+						}
+						if sid := strVal(reality["short_id"], ""); sid != "" {
+							q.Set("sid", sid)
+						}
+					} else {
+						q.Set("security", "tls")
+					}
+					if sni := strVal(tlsMap["server_name"], ""); sni != "" {
+						q.Set("sni", sni)
+					}
+					if boolVal(tlsMap["insecure"]) {
+						q.Set("allowInsecure", "1")
+					}
+					if fp := nestedStr(tlsMap, "utls", "fingerprint"); fp != "" {
+						q.Set("fp", fp)
+					}
+				}
+			}
+			if flow := strVal(ob["flow"], ""); flow != "" {
+				q.Set("flow", flow)
+			}
+			applySingboxTransport(ob, q)
+			uri = fmt.Sprintf("vless://%s@%s:%d?%s#%s", url.User(uuid).String(), host, port, q.Encode(), url.PathEscape(tag))
+		case "vmess":
+			netType := defaultStr(nestedStr(ob, "transport", "type"), "tcp")
+			vmPath := nestedStr(ob, "transport", "path")
+			vmHost := ""
+			if tr, ok := ob["transport"].(map[string]any); ok {
+				if hdrs, ok := tr["headers"].(map[string]any); ok {
+					vmHost = strVal(hdrs["Host"], "")
+				}
+				if netType == "grpc" && vmPath == "" {
+					vmPath = strVal(tr["service_name"], "")
+				}
+			}
 			sni := nestedStr(ob, "tls", "server_name")
-			flow := strVal(ob["flow"], "")
-			uri = fmt.Sprintf("vless://%s@%s:%d?encryption=none&security=tls&sni=%s&flow=%s#%s", uuid, host, port, url.QueryEscape(sni), url.QueryEscape(flow), url.PathEscape(tag))
+			if vmHost == "" {
+				vmHost = sni
+			}
+			tlsStr := ""
+			if nestedBool(ob, "tls", "enabled") {
+				tlsStr = "tls"
+			}
+			vm := map[string]any{
+				"v":    "2",
+				"ps":   tag,
+				"add":  server,
+				"port": port,
+				"id":   strVal(ob["uuid"], ""),
+				"aid":  strconv.Itoa(intVal(ob["alter_id"], 0)),
+				"net":  netType,
+				"type": "none",
+				"host": vmHost,
+				"path": vmPath,
+				"tls":  tlsStr,
+				"sni":  sni,
+			}
+			b, _ := json.Marshal(vm)
+			uri = "vmess://" + base64.StdEncoding.EncodeToString(b)
 		case "hysteria2":
 			pass := strVal(ob["password"], "")
-			sni := nestedStr(ob, "tls", "server_name")
-			uri = fmt.Sprintf("hysteria2://%s@%s:%d?sni=%s#%s", url.QueryEscape(pass), host, port, url.QueryEscape(sni), url.PathEscape(tag))
+			q := url.Values{}
+			if sni := nestedStr(ob, "tls", "server_name"); sni != "" {
+				q.Set("sni", sni)
+			}
+			if nestedBool(ob, "tls", "insecure") {
+				q.Set("insecure", "1")
+			}
+			if obfsType := nestedStr(ob, "obfs", "type"); obfsType != "" {
+				q.Set("obfs", obfsType)
+				if obfsPass := nestedStr(ob, "obfs", "password"); obfsPass != "" {
+					q.Set("obfs-password", obfsPass)
+				}
+			}
+			uri = fmt.Sprintf("hysteria2://%s@%s:%d?%s#%s", url.User(pass).String(), host, port, q.Encode(), url.PathEscape(tag))
+		case "tuic":
+			uuid := strVal(ob["uuid"], "")
+			pass := strVal(ob["password"], "")
+			q := url.Values{}
+			if sni := nestedStr(ob, "tls", "server_name"); sni != "" {
+				q.Set("sni", sni)
+			}
+			if nestedBool(ob, "tls", "insecure") {
+				q.Set("allow_insecure", "1")
+			}
+			q.Set("congestion_control", defaultStr(strVal(ob["congestion_control"], ""), "bbr"))
+			uri = fmt.Sprintf("tuic://%s@%s:%d?%s#%s", url.UserPassword(uuid, pass).String(), host, port, q.Encode(), url.PathEscape(tag))
 		}
 		if uri != "" {
 			if n, ok := ParseNodeURI(uri, subID, subTag, i+1); ok {
@@ -326,6 +481,7 @@ func parseClashYAML(raw, subID, subTag string) []model.Node {
 	var items []map[string]string
 	lines := strings.Split(raw, "\n")
 	inProxies := false
+	proxyIndent := -1
 	var cur map[string]string
 
 	for _, line := range lines {
@@ -333,9 +489,11 @@ func parseClashYAML(raw, subID, subTag string) []model.Node {
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		if !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "\t") && !strings.HasPrefix(trimmed, "-") {
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if indent == 0 && !strings.HasPrefix(trimmed, "-") {
 			if strings.HasPrefix(trimmed, "proxies:") {
 				inProxies = true
+				proxyIndent = -1
 				continue
 			}
 			if inProxies {
@@ -346,6 +504,13 @@ func parseClashYAML(raw, subID, subTag string) []model.Node {
 			continue
 		}
 		if strings.HasPrefix(trimmed, "-") {
+			if proxyIndent < 0 {
+				proxyIndent = indent
+			}
+			if indent > proxyIndent {
+				// Nested YAML sequence item (e.g. alpn:\n  - h2), ignore without starting a new proxy
+				continue
+			}
 			if len(cur) > 0 {
 				items = append(items, cur)
 				cur = nil
@@ -442,7 +607,7 @@ func clashProxyToURI(p map[string]string) string {
 		if p["grpc-service-name"] != "" {
 			q.Set("serviceName", p["grpc-service-name"])
 		}
-		return fmt.Sprintf("trojan://%s@%s:%s?%s#%s", url.QueryEscape(p["password"]), host, port, q.Encode(), url.PathEscape(name))
+		return fmt.Sprintf("trojan://%s@%s:%s?%s#%s", url.User(p["password"]).String(), host, port, q.Encode(), url.PathEscape(name))
 	case "vless":
 		q := url.Values{}
 		q.Set("encryption", "none")
@@ -462,6 +627,9 @@ func clashProxyToURI(p map[string]string) string {
 		if sni != "" {
 			q.Set("sni", sni)
 		}
+		if p["skip-cert-verify"] == "true" {
+			q.Set("allowInsecure", "1")
+		}
 		if p["flow"] != "" {
 			q.Set("flow", p["flow"])
 		}
@@ -480,7 +648,7 @@ func clashProxyToURI(p map[string]string) string {
 		if p["grpc-service-name"] != "" {
 			q.Set("serviceName", p["grpc-service-name"])
 		}
-		return fmt.Sprintf("vless://%s@%s:%s?%s#%s", p["uuid"], host, port, q.Encode(), url.PathEscape(name))
+		return fmt.Sprintf("vless://%s@%s:%s?%s#%s", url.User(p["uuid"]).String(), host, port, q.Encode(), url.PathEscape(name))
 	case "hysteria2":
 		q := url.Values{}
 		if sni != "" {
@@ -495,7 +663,7 @@ func clashProxyToURI(p map[string]string) string {
 				q.Set("obfs-password", p["obfs-password"])
 			}
 		}
-		return fmt.Sprintf("hysteria2://%s@%s:%s?%s#%s", url.QueryEscape(p["password"]), host, port, q.Encode(), url.PathEscape(name))
+		return fmt.Sprintf("hysteria2://%s@%s:%s?%s#%s", url.User(p["password"]).String(), host, port, q.Encode(), url.PathEscape(name))
 	case "vmess":
 		netType := defaultStr(p["network"], "tcp")
 		vmHost := wsHost
@@ -531,8 +699,11 @@ func clashProxyToURI(p map[string]string) string {
 		if sni != "" {
 			q.Set("sni", sni)
 		}
+		if p["skip-cert-verify"] == "true" {
+			q.Set("allow_insecure", "1")
+		}
 		q.Set("congestion_control", defaultStr(p["congestion-controller"], "bbr"))
-		return fmt.Sprintf("tuic://%s:%s@%s:%s?%s#%s", url.QueryEscape(p["uuid"]), url.QueryEscape(p["password"]), host, port, q.Encode(), url.PathEscape(name))
+		return fmt.Sprintf("tuic://%s@%s:%s?%s#%s", url.UserPassword(p["uuid"], p["password"]).String(), host, port, q.Encode(), url.PathEscape(name))
 	}
 	return ""
 }
@@ -656,6 +827,41 @@ func nestedStr(m map[string]any, k1, k2 string) string {
 	return ""
 }
 
+func boolVal(v any) bool {
+	b, _ := v.(bool)
+	return b
+}
+
+func nestedBool(m map[string]any, k1, k2 string) bool {
+	if sub, ok := m[k1].(map[string]any); ok {
+		return boolVal(sub[k2])
+	}
+	return false
+}
+
+func applySingboxTransport(ob map[string]any, q url.Values) {
+	tr, ok := ob["transport"].(map[string]any)
+	if !ok {
+		return
+	}
+	tt := strings.ToLower(strVal(tr["type"], ""))
+	if tt == "" {
+		return
+	}
+	q.Set("type", tt)
+	if p := strVal(tr["path"], ""); p != "" {
+		q.Set("path", p)
+	}
+	if svc := strVal(tr["service_name"], ""); svc != "" {
+		q.Set("serviceName", svc)
+	}
+	if hdrs, ok := tr["headers"].(map[string]any); ok {
+		if h := strVal(hdrs["Host"], ""); h != "" {
+			q.Set("host", h)
+		}
+	}
+}
+
 func defaultStr(s, def string) string {
 	if s == "" {
 		return def
@@ -722,7 +928,9 @@ func normalizeShadowrocketVLESS(uuid, host, port string, origQ url.Values, name 
 
 func normalizeShadowrocketQueryURI(u *url.URL, scheme, host string, port int, name string) string {
 	origQ := u.Query()
-	hasSRParams := origQ.Get("peer") != "" || origQ.Get("obfs") != "" || origQ.Get("obfsParam") != "" || origQ.Get("tfo") != ""
+	obfs := strings.ToLower(origQ.Get("obfs"))
+	isSRObfs := scheme != "hysteria2" && (obfs == "grpc" || obfs == "websocket" || obfs == "ws")
+	hasSRParams := origQ.Get("peer") != "" || isSRObfs || origQ.Get("obfsParam") != "" || origQ.Get("tfo") != ""
 	if !hasSRParams {
 		return u.String()
 	}
@@ -730,8 +938,15 @@ func normalizeShadowrocketQueryURI(u *url.URL, scheme, host string, port int, na
 	q := url.Values{}
 	for k, vals := range origQ {
 		switch k {
-		case "peer", "obfs", "obfsParam", "path", "tfo", "remarks":
+		case "peer", "obfsParam", "tfo", "remarks":
 			continue
+		case "obfs", "path":
+			if isSRObfs {
+				continue
+			}
+			for _, v := range vals {
+				q.Add(k, v)
+			}
 		default:
 			for _, v := range vals {
 				q.Add(k, v)
@@ -747,27 +962,24 @@ func normalizeShadowrocketQueryURI(u *url.URL, scheme, host string, port int, na
 		q.Set("sni", sni)
 	}
 
-	obfs := strings.ToLower(origQ.Get("obfs"))
-	switch obfs {
-	case "grpc":
-		q.Set("type", "grpc")
-		if svc := origQ.Get("path"); svc != "" {
-			q.Set("serviceName", svc)
-		}
-		if auth := origQ.Get("obfsParam"); auth != "" {
-			q.Set("authority", auth)
-		}
-	case "websocket", "ws":
-		q.Set("type", "ws")
-		if p := origQ.Get("path"); p != "" {
-			q.Set("path", p)
-		}
-		if h := origQ.Get("obfsParam"); h != "" {
-			q.Set("host", h)
-		}
-	default:
-		if p := origQ.Get("path"); p != "" {
-			q.Set("path", p)
+	if isSRObfs {
+		switch obfs {
+		case "grpc":
+			q.Set("type", "grpc")
+			if svc := origQ.Get("path"); svc != "" {
+				q.Set("serviceName", svc)
+			}
+			if auth := origQ.Get("obfsParam"); auth != "" {
+				q.Set("authority", auth)
+			}
+		case "websocket", "ws":
+			q.Set("type", "ws")
+			if p := origQ.Get("path"); p != "" {
+				q.Set("path", p)
+			}
+			if h := origQ.Get("obfsParam"); h != "" {
+				q.Set("host", h)
+			}
 		}
 	}
 

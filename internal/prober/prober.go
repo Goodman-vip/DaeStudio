@@ -1,10 +1,8 @@
 package prober
 
 import (
-	"fmt"
-	"net"
+	"context"
 	"net/http"
-	"strconv"
 	"sync"
 	"time"
 
@@ -14,6 +12,8 @@ import (
 // Result holds the active latency check result for one node.
 type Result struct {
 	ID        string `json:"id"`
+	Method    string `json:"method"`
+	Status    string `json:"status"`
 	LatencyMs int    `json:"latencyMs"`
 	Alive     bool   `json:"alive"`
 	CheckedAt string `json:"checkedAt"`
@@ -30,70 +30,41 @@ type SiteCheck struct {
 	LatencyMs int    `json:"latencyMs"`
 }
 
-// ProbeNodes performs concurrent TCP handshake latency checks across nodes with bounded concurrency.
-func ProbeNodes(nodes []model.Node, timeout time.Duration, concurrency int) []Result {
-	if concurrency <= 0 {
-		concurrency = 16
+// ProbeNodes uses dae's native HTTP check when the active node is available.
+func ProbeNodes(ctx context.Context, nodes []model.Node, timeout time.Duration, mark int) []Result {
+	native := discoverNative(ctx)
+	concurrency := 20
+	if native != nil {
+		concurrency = 4
 	}
-	if timeout <= 0 {
-		timeout = 3 * time.Second
-	}
-
 	results := make([]Result, len(nodes))
-	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
-
-	for idx, n := range nodes {
-		sem <- struct{}{}
+	jobs := make(chan int)
+	for i := 0; i < min(concurrency, len(nodes)); i++ {
 		wg.Add(1)
-		go func(i int, node model.Node) {
+		go func() {
 			defer wg.Done()
-			defer func() { <-sem }()
-
-			results[i] = ProbeSingle(node, timeout)
-		}(idx, n)
+			for i := range jobs {
+				node := nodes[i]
+				if native != nil {
+					if result, handled := native.probe(ctx, node); handled {
+						results[i] = result
+						continue
+					}
+				}
+				results[i] = runEntry(ctx, node, timeout, mark)
+			}
+		}()
 	}
+	for i := range nodes {
+		if ctx.Err() != nil {
+			break
+		}
+		jobs <- i
+	}
+	close(jobs)
 	wg.Wait()
 	return results
-}
-
-// ProbeSingle measures TCP connect RTT to a node's server:port endpoint.
-func ProbeSingle(node model.Node, timeout time.Duration) Result {
-	now := time.Now().Format(time.RFC3339)
-	if node.Address == "" || node.Port <= 0 {
-		return Result{
-			ID:        node.ID,
-			LatencyMs: 0,
-			Alive:     false,
-			CheckedAt: now,
-			Error:     "无效节点地址或端口",
-		}
-	}
-
-	target := net.JoinHostPort(node.Address, strconv.Itoa(node.Port))
-	start := time.Now()
-	conn, err := net.DialTimeout("tcp", target, timeout)
-	elapsed := time.Since(start)
-	if err != nil {
-		return Result{
-			ID:        node.ID,
-			LatencyMs: 0,
-			Alive:     false,
-			CheckedAt: now,
-			Error:     fmt.Sprintf("连接超时或拒绝: %v", err),
-		}
-	}
-	_ = conn.Close()
-	ms := int(elapsed.Milliseconds())
-	if ms < 1 {
-		ms = 1
-	}
-	return Result{
-		ID:        node.ID,
-		LatencyMs: ms,
-		Alive:     true,
-		CheckedAt: now,
-	}
 }
 
 // ProbeConnectivity tests real HTTP/HTTPS connectivity from the router to domestic and global endpoints.

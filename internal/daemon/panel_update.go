@@ -25,7 +25,7 @@ import (
 
 // PanelVersion and DefaultUpdateRepo can be overridden at link time via -ldflags "-X ...".
 var (
-	PanelVersion      = "v2.0.3"
+	PanelVersion      = "v2.0.4"
 	DefaultUpdateRepo = "skylink9119/DaeStudio"
 )
 
@@ -173,6 +173,20 @@ func isAllowedReleaseHost(host string) bool {
 	}
 }
 
+func mirrorOperatorOf(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	switch {
+	case h == "github.com" || h == "api.github.com" || strings.HasSuffix(h, ".githubusercontent.com"):
+		return "github"
+	case h == "gh-proxy.com" || h == "gh-proxy.org" || strings.HasSuffix(h, ".gh-proxy.com") || strings.HasSuffix(h, ".gh-proxy.org"):
+		return "gh-proxy"
+	case h == "ghfast.top" || strings.HasSuffix(h, ".ghfast.top"):
+		return "ghfast"
+	default:
+		return h
+	}
+}
+
 func hostOfURL(rawURL string) string {
 	if u, err := url.Parse(rawURL); err == nil && u.Hostname() != "" {
 		return u.Hostname()
@@ -206,6 +220,7 @@ func fetchGitHubSingleURL(ctx context.Context, rawURL string, timeout time.Durat
 		return nil, "", err
 	}
 	isAPICall := strings.EqualFold(req.URL.Hostname(), "api.github.com")
+	isMetadataCall := isAPICall || strings.HasSuffix(rawURL, ".dgst") || strings.HasSuffix(rawURL, "SHA256SUMS")
 	req.Header.Set("User-Agent", "DaeStudio/"+PanelVersion)
 	if isAPICall {
 		req.Header.Set("Accept", "application/vnd.github+json")
@@ -217,6 +232,7 @@ func fetchGitHubSingleURL(ctx context.Context, rawURL string, timeout time.Durat
 		TLSHandshakeTimeout:   6 * time.Second,
 		ResponseHeaderTimeout: 8 * time.Second,
 	}
+	configureCoreTransport(ctx, transport)
 	var finalURL string
 	client := &http.Client{
 		Timeout:   timeout,
@@ -227,9 +243,9 @@ func fetchGitHubSingleURL(ctx context.Context, rawURL string, timeout time.Durat
 				(r.URL.Port() != "" && r.URL.Port() != "443") {
 				return fmt.Errorf("下载重定向地址不受信任 (%s)", host)
 			}
-			if isAPICall {
+			if isMetadataCall {
 				if !isAllowedReleaseHost(host) {
-					return fmt.Errorf("API 重定向地址不受信任 (%s)", host)
+					return fmt.Errorf("元数据重定向地址不受信任 (%s)", host)
 				}
 			} else if err := validateSafeHTTPSURL(r.URL.String()); err != nil {
 				return fmt.Errorf("下载重定向地址不受信任 (%s)", host)
@@ -458,6 +474,11 @@ func writeSyncedFile(path string, r io.Reader, mode os.FileMode, maxBytes int64)
 // StagePanelUpdate downloads, SHA-256 verifies, self-tests, and atomically replaces the running daed-next binary.
 // It returns a function that triggers a background service restart after the HTTP response has been sent.
 func (m *Manager) StagePanelUpdate(ctx context.Context, repo, version string) (func() error, error) {
+	if !m.opMu.TryLock() {
+		return nil, fmt.Errorf("当前有其他系统变更操作正在进行，请稍后重试")
+	}
+	defer m.opMu.Unlock()
+
 	release, err := m.CheckPanel(ctx, repo)
 	if err != nil {
 		return nil, err

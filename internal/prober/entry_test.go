@@ -1,0 +1,45 @@
+package prober
+
+import (
+	"context"
+	"daed-next/internal/model"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestPublicSubTwoMillisecondsIsNotHealthy(t *testing.T) {
+	if r := recordLatency(Result{Method: "tls"}, 1900*time.Microsecond, false); r.Alive || r.Status != "suspect" {
+		t.Fatal(r)
+	}
+	if r := recordLatency(Result{}, 300*time.Microsecond, true); !r.Alive || r.LatencyMs != 0 {
+		t.Fatal(r)
+	}
+}
+func TestNativeHTTPProbe(t *testing.T) {
+	var id string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/v1/capabilities":
+			w.Write([]byte(`{"resources":{"probes":{"available":true}}}`))
+		case strings.HasPrefix(r.URL.Path, "/api/v1/nodes/"):
+			id = strings.TrimPrefix(r.URL.Path, "/api/v1/nodes/")
+			w.Write([]byte(`{"id":"` + id + `"}`))
+		case r.URL.Path == "/api/v1/probes":
+			w.WriteHeader(202)
+			w.Write([]byte(`{"operation_id":"op"}`))
+		case r.URL.Path == "/api/v1/operations/op":
+			w.Write([]byte(`{"status":"succeeded","result":{"results":[{"member_id":"` + id + `","kind":"http","state":"healthy","latency_ms":79.4}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("DAESTUDIO_DAE_API_ADDR", strings.TrimPrefix(server.URL, "http://"))
+	res := ProbeNodes(context.Background(), []model.Node{{ID: "a", URI: "test"}}, time.Second, 256)
+	if len(res) != 1 || !res[0].Alive || res[0].Method != "http" || res[0].LatencyMs != 79 {
+		t.Fatal(res)
+	}
+}

@@ -1,12 +1,14 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DaeStudio · dae 控制中心</title>
   <link rel="stylesheet" href="/css/app.css" />
+  <link rel="stylesheet" href="/css/glass.css" />
 </head>
-<body>
+<body class="daestudio-root" data-glass="off" data-theme="light">
+  <script src="/js/appearance.js"></script>
   <div id="app" class="layout">
     <div id="sidebar-backdrop" class="backdrop hidden"></div>
 
@@ -51,7 +53,7 @@
       <div class="sidebar-foot">
         <div class="foot-row">
           <span class="text-muted">面板版本</span>
-          <button id="side-panel-ver" type="button" class="tag tag-primary mono ver-pill-btn" title="点击查看面板版本与检测更新">v2.0.3</button>
+          <button id="side-panel-ver" type="button" class="tag tag-primary mono ver-pill-btn" title="点击查看面板版本与检测更新">v2.0.4</button>
         </div>
         <div class="foot-row">
           <span class="text-muted">核心版本</span>
@@ -87,8 +89,12 @@
             <span class="dirty-dot"></span>
             <span>配置已修改，待应用</span>
           </span>
-          <button id="btn-theme" class="btn btn-subtle btn-sm" title="切换深浅色外观">☀ 浅色</button>
-          <button id="btn-save-apply" class="btn btn-primary btn-sm">保存并应用</button>
+          <button id="btn-theme" class="btn btn-subtle btn-sm" aria-label="深色模式" aria-pressed="false" title="切换深浅色外观">☾ 深色</button>
+          <button id="btn-glass" type="button" class="btn btn-subtle btn-sm" aria-label="液态玻璃" aria-pressed="false" title="液态玻璃">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 2C10 6 5 10 5 15a7 7 0 0 0 14 0c0-5-5-9-7-13Z"/><path d="M8.5 15.5a3.5 3.5 0 0 0 3 3"/></svg>
+            <span>液态玻璃</span>
+          </button>
+          <button id="btn-save-apply" class="btn btn-sm">保存并应用</button>
         </div>
       </header>
 

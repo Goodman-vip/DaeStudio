@@ -8,7 +8,7 @@
     "logLevel": "warn",
     "tproxyPort": 12345,
     "tproxyPortProtect": true,
-    "soMarkFromDae": 0,
+    "soMarkFromDae": 256,
     "allowInsecure": false,
     "autoConfigKernelParameter": true,
     "checkInterval": "300s",
@@ -43,8 +43,8 @@
         "id": "default-dns-1",
         "enabled": true,
         "expr": "qname(geosite:private)",
-        "target": "alidns",
-        "comment": "局域网与私有域名直连解析"
+        "target": "asis",
+        "comment": "局域网与私有域名放行本地解析（不发往公网 DNS）"
       },
       {
         "id": "default-dns-2",
@@ -85,7 +85,7 @@
           {
             "negate": false,
             "field": "pname",
-            "value": "NetworkManager, netifd, odhcp6c, pppd, ntpd, chronyd"
+            "value": "NetworkManager, netifd, udhcpc, odhcp6c, odhcpd, pppd, ntpd, chronyd"
           }
         ],
         "outbound": "must_direct"
@@ -166,15 +166,39 @@
         "outbound": "proxy"
       },
       {
+        "id": "default-route-quic",
+        "enabled": false,
+        "name": "阻断海外 UDP 443 / QUIC（防节点限速卡顿，按需开启）",
+        "category": "block",
+        "conditions": [
+          {
+            "negate": true,
+            "field": "dip",
+            "value": "geoip:cn"
+          },
+          {
+            "negate": false,
+            "field": "l4proto",
+            "value": "udp"
+          },
+          {
+            "negate": false,
+            "field": "dport",
+            "value": "443"
+          }
+        ],
+        "outbound": "block"
+      },
+      {
         "id": "default-route-7",
         "enabled": true,
-        "name": "国际流媒体走流媒体策略组",
+        "name": "国际流媒体走流媒体策略组（YouTube / Netflix / Disney+ / Spotify）",
         "category": "media",
         "conditions": [
           {
             "negate": false,
             "field": "domain",
-            "value": "suffix:youtube.com, suffix:youtu.be, suffix:googlevideo.com, suffix:ytimg.com, suffix:youtubei.googleapis.com, suffix:netflix.com, suffix:nflxvideo.net, suffix:disneyplus.com, suffix:spotify.com"
+            "value": "geosite:youtube, geosite:netflix, geosite:disney, geosite:spotify"
           }
         ],
         "outbound": "streaming"
