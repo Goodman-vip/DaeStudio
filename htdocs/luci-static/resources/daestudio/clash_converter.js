@@ -26,7 +26,7 @@ function endpoint(p) {
 }
 function node(p) {
   const name = required(p,"name"), protocol = required(p,"type").toLowerCase();
-  for (const k of ["dialer-proxy","smux","multiplex","ports","ech-opts","ip-version","interface-name","routing-mark","packet-encoding"]) {
+  for (const k of ["dialer-proxy","smux","multiplex","ports","ech-opts"]) {
     if (p[k] != null && p[k] !== false && p[k]?.enabled !== false) fail("不支持 "+k);
   }
   const {address,port,authority}=endpoint(p);
@@ -43,8 +43,9 @@ function node(p) {
   let credentials="", scheme=protocol,uri;
   switch(protocol) {
   case "vmess": {
-    if (p["reality-opts"] || insecure) fail("不支持此 VMess TLS 选项");
+    if (p["reality-opts"]) fail("不支持此 VMess Reality 选项");
     const vm={v:"2",ps:name,add:address,port:String(port),id:required(p,"uuid"),aid:String(p.alterId || 0),scy:p.cipher || "auto",net:transport,type:transport==="grpc"?"gun":"none",host:host || "",path:transport==="grpc"?grpc["grpc-service-name"] || "":ws.path || "",tls:p.tls?"tls":"",sni:sni || "",alpn:(p.alpn || []).join(","),fp:p["client-fingerprint"] || ""};
+    if (insecure) vm.skipCertVerify = true;
     uri="vmess://"+encode64(JSON.stringify(vm)); break;
   }
   case "vless":
@@ -90,21 +91,91 @@ function node(p) {
   uri ||= scheme+"://"+credentials+authority+(q.size?"?"+q:"")+"#"+enc(name);
   return {name,protocol,address,port,uri,subTag:"openclash",subId:"",enabled:true,region:"OTHER",latencyMs:-1};
 }
-function rule(line) {
-  if(typeof line!=="string")fail("规则须为字符串");
-  const [type,value,action,...rest]=line.split(",").map(x=>x.trim());
-  if(!value || !action || rest.some(x=>x!=="no-resolve"))fail("不支持的规则参数");
-  const kind={"DOMAIN-SUFFIX":"suffix","DOMAIN-KEYWORD":"keyword",DOMAIN:"full",GEOSITE:"geosite",GEOIP:"geoip","IP-CIDR":"cidr","IP-CIDR6":"cidr"}[type];
+function ruleAtom(type, value) {
+  const kind={"DOMAIN-SUFFIX":"suffix","DOMAIN-KEYWORD":"keyword",DOMAIN:"full",GEOSITE:"geosite",GEOIP:"geoip","IP-CIDR":"cidr","IP-CIDR6":"cidr","SRC-IP-CIDR":"sip","DST-PORT":"dport","SRC-PORT":"sport","PROCESS-NAME":"pname",NETWORK:"l4proto"}[type];
   if(!kind)fail("不支持规则 "+type);
   if(!/^[\p{L}\p{N}_.@!:/-]+$/u.test(value))fail("匹配值含非法字符");
-  const expr=kind==="geoip"?"dip(geoip:"+value+")":kind==="cidr"?"dip('"+value+"')":kind==="geosite"?"domain(geosite:"+value+")":"domain("+kind+": "+value+")";
-  if(kind==="cidr"){
+  if(kind==="cidr" || kind==="sip"){
     const [ip,bits,...extra]=value.split("/");
-    if(extra.length || !/^\d+$/.test(bits) || Number(bits)>(type==="IP-CIDR6"?128:32)) fail("无效 CIDR");
-    if(type==="IP-CIDR6"){if(!ip.includes(":"))fail("需要 IPv6");new URL("http://["+ip+"]");}
+    const isV6=type==="IP-CIDR6" || ip.includes(":");
+    if(extra.length || !/^\d+$/.test(bits) || Number(bits)>(isV6?128:32)) fail("无效 CIDR");
+    if(isV6){if(!ip.includes(":"))fail("需要 IPv6");new URL("http://["+ip+"]");}
     else if(!/^\d+\.\d+\.\d+\.\d+$/.test(ip) || ip.split(".").some(n=>Number(n)>255))fail("无效 IPv4");
   }
-  return {enabled:true,name:line,rawExpr:expr,conditions:[],outbound:action==="DIRECT"?"direct":/^REJECT(?:-DROP)?$/.test(action)?"block":"proxy"};
+  if(kind==="dport" || kind==="sport"){
+    if(!/^\d+(?:-\d+)?$/.test(value))fail("无效端口范围");
+  }
+  if(kind==="l4proto" && !/^(tcp|udp)$/i.test(value))fail("无效协议 "+value);
+  if(kind==="geoip") return "dip(geoip:"+(value.toLowerCase()==="lan"?"private":value.toLowerCase())+")";
+  if(kind==="cidr") return "dip('"+value+"')";
+  if(kind==="sip") return "sip('"+value+"')";
+  if(kind==="geosite") return "domain(geosite:"+value.toLowerCase()+")";
+  if(kind==="dport") return "dport("+value+")";
+  if(kind==="sport") return "sport("+value+")";
+  if(kind==="pname") return "pname("+value+")";
+  if(kind==="l4proto") return "l4proto("+value.toLowerCase()+")";
+  return "domain("+kind+": "+value+")";
+}
+function splitTopLevelCSV(str) {
+  const out=[]; let depth=0, start=0;
+  for(let i=0;i<str.length;i++){
+    const ch=str[i];
+    if(ch==="(") depth++;
+    else if(ch===")") depth--;
+    else if(ch==="," && depth===0){ out.push(str.slice(start,i).trim()); start=i+1; }
+  }
+  out.push(str.slice(start).trim());
+  return out;
+}
+function parseLogicExpr(raw) {
+  const s=raw.trim();
+  if(!s.startsWith("(") || !s.endsWith(")")) fail("不支持的组合规则语法");
+  const inner=s.slice(1,-1).trim();
+  const items=splitTopLevelCSV(inner);
+  const exprs=[];
+  for(const item of items){
+    if(item.startsWith("(") && item.endsWith(")")){
+      const parts=splitTopLevelCSV(item.slice(1,-1));
+      const t=(parts[0] || "").toUpperCase();
+      if(t==="AND" || t==="OR" || t==="NOT"){
+        if(parts.length!==2) fail("不支持的组合规则语法");
+        const sub=parseLogicExpr(parts[1]);
+        exprs.push(renderLogic(t,sub));
+      } else {
+        if(parts.length<2) fail("不支持的规则参数");
+        exprs.push(ruleAtom(t, parts[1]));
+      }
+    } else fail("不支持的组合规则语法");
+  }
+  if(!exprs.length) fail("组合规则为空");
+  return exprs;
+}
+function renderLogic(type, terms) {
+  if(type==="AND") return terms.join(" && ");
+  if(type==="NOT" && terms.length===1 && !terms[0].includes(" && ") && !terms[0].startsWith("!")) return "!"+terms[0];
+  fail("此组合无法表示为单条 dae 分流规则："+type);
+}
+function rule(line) {
+  if(typeof line!=="string")fail("规则须为字符串");
+  const parts=splitTopLevelCSV(line);
+  const type=(parts[0] || "").toUpperCase();
+  if(type==="MATCH")fail("兜底规则 MATCH 由面板默认出口控制，无需导入");
+  if(type==="AND" || type==="OR" || type==="NOT"){
+    if(parts.length!==3)fail("不支持的组合规则参数");
+    const sub=parseLogicExpr(parts[1]);
+    const expr=renderLogic(type,sub);
+    const upperAct=parts[2].toUpperCase();
+    return {enabled:true,name:line,rawExpr:expr,conditions:[],outbound:upperAct==="DIRECT"?"direct":/^REJECT(?:-DROP)?$/.test(upperAct)?"block":"proxy"};
+  }
+  const [value,action,...rest]=parts.slice(1);
+  if(!value || !action || rest.some(x=>x!=="no-resolve" && x!=="src"))fail("不支持的规则参数");
+  let expr=ruleAtom(type, value);
+  if(rest.includes("src")){
+    if(!expr.startsWith("dip("))fail("此规则不支持 src 参数");
+    expr="sip("+expr.slice(4);
+  }
+  const upperAct=action.toUpperCase();
+  return {enabled:true,name:line,rawExpr:expr,conditions:[],outbound:upperAct==="DIRECT"?"direct":/^REJECT(?:-DROP)?$/.test(upperAct)?"block":"proxy"};
 }
 export function convertClash(text) {
   if(new TextEncoder().encode(text).length>4*1024*1024)fail("文件超过 4 MiB");

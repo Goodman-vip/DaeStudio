@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      replace_assets:
+        description: "Rebuild the existing release matching the Makefile version"
+        type: boolean
+        default: false
 
 jobs:
   release:
@@ -116,3 +121,23 @@ jobs:
             LICENSE
             scripts/install.sh
             scripts/uninstall.sh
+
+      - name: Replace existing release packages on explicit dispatch
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.replace_assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          tag="v$DAED_NEXT_VERSION"
+          mapfile -t assets < <(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          (( ${#assets[@]} > 0 ))
+          cp ../LICENSE ../scripts/{install,uninstall}.sh .
+          sha256sum -c SHA256SUMS
+          for name in "${assets[@]}"; do test -s "$name"; done
+          for name in "${assets[@]}"; do
+            if [[ "$name" != SHA256SUMS ]]; then
+              gh release upload "$tag" "$name" --repo "$GITHUB_REPOSITORY" --clobber
+            fi
+          done
+          gh release upload "$tag" SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
